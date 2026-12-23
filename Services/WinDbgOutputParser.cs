@@ -56,6 +56,7 @@ public sealed class WinDbgOutputParser
     {
         output ??= "";
         eventMessage ??= "";
+        var compact = Regex.Match(output, @"(?im)^\s*BugCheck\s+((?:0x)?[a-f0-9]+),\s*\{([^}\r\n]+)\}");
         var heading = Regex.Match(output, @"(?im)^\s*([A-Z][A-Z0-9_]+)\s+\(([0-9a-fA-F]+)\)\s*$");
         var bugCode = Value(output, "BUGCHECK_CODE");
         if (string.IsNullOrWhiteSpace(bugCode) && heading.Success) bugCode = heading.Groups[2].Value;
@@ -64,11 +65,16 @@ public sealed class WinDbgOutputParser
             bugCode = Regex.Match(output, @"(?im)Bugcheck code\s+([0-9a-fA-F`]+)").Groups[1].Value;
         }
 
-        var eventHex = Regex.Matches(eventMessage, @"(?i)0x[0-9a-f]{1,16}").Select(x => x.Value).ToList();
+        if (bugCode.Length == 0) bugCode = compact.Groups[1].Value;
+        var eventHex = bugCode.Length > 0 ? new List<string>() : Regex.Matches(eventMessage, @"(?i)0x[0-9a-f]{1,16}").Select(x => x.Value).ToList();
         if (string.IsNullOrWhiteSpace(bugCode) && eventHex.Count > 0) bugCode = eventHex[0];
         bugCode = BugCheckKnowledgeBase.NormalizeCode(bugCode);
 
         var args = ParseArguments(output);
+        var tuple = compact.Success ? compact.Groups[2].Value : Regex.Match(output, @"(?im)^\s*Arguments[ \t]+([^\r\n]+)").Groups[1].Value;
+        var parts = tuple.Split([',', ' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+        if (args.Count == 0 && parts.Length == 4 && parts.All(x => BugCheckKnowledgeBase.TryParseHex(x, out _)))
+            args.AddRange(parts);
         if (args.Count == 0 && eventHex.Count > 1) args.AddRange(eventHex.Skip(1).Take(4));
         var knowledge = BugCheckKnowledgeBase.Get(bugCode);
         var bugName = heading.Success ? heading.Groups[1].Value.Trim() : knowledge.Name;
@@ -76,19 +82,21 @@ public sealed class WinDbgOutputParser
         var exceptionCode = ExtractHex(Value(output, "EXCEPTION_CODE"), 8);
         if (string.IsNullOrWhiteSpace(exceptionCode)) exceptionCode = ExtractHex(Value(output, "EXCEPTION_CODE_STR"), 8);
         if (string.IsNullOrWhiteSpace(exceptionCode)) exceptionCode = BugCheckKnowledgeBase.InferExceptionCode(bugCode, args);
+        if (exceptionCode.Length == 0) exceptionCode = ExtractHex(Value(output, "ExceptionCode"), 8);
         var exceptionName = DescribeException(exceptionCode);
         var readAddress = NormalizeOptionalAddress(Value(output, "READ_ADDRESS"));
         var writeAddress = NormalizeOptionalAddress(Value(output, "WRITE_ADDRESS"));
-        var access = ParseExceptionAccess(output, readAddress, writeAddress);
+        var access = ParseExceptionAccess(exceptionCode is "0xC0000005" or "0xC0000006" ? output : "", readAddress, writeAddress);
         if (string.IsNullOrWhiteSpace(access.Type)) access = access with { Type = BugCheckKnowledgeBase.InferAccessType(bugCode, args) };
         if (string.IsNullOrWhiteSpace(access.Address))
         {
             access = access with { Address = !string.IsNullOrWhiteSpace(readAddress) ? readAddress : !string.IsNullOrWhiteSpace(writeAddress) ? writeAddress : BugCheckKnowledgeBase.InferAttemptedAddress(bugCode, args) };
         }
 
-        var faultingAddress = FirstNonEmpty(
-            AddressFromField(Value(output, "ExceptionAddress")),
-            BugCheckKnowledgeBase.InferFaultingAddress(bugCode, args));
+        var reported = AddressFromField(Value(output, "ExceptionAddress"));
+        var inferred = BugCheckKnowledgeBase.InferFaultingAddress(bugCode, args);
+        var faultingAddress = reported.Length > 0 && inferred.Length > 0 && reported != inferred
+            ? "" : FirstNonEmpty(inferred, reported);
         var registers = ParseRegisters(output, faultingAddress);
         if (string.IsNullOrWhiteSpace(faultingAddress) && registers.TryGetValue("RIP", out var rip)) faultingAddress = rip;
         var faulting = ParseFaultingInstruction(output, faultingAddress);
@@ -141,7 +149,7 @@ public sealed class WinDbgOutputParser
                 ? FaultEvidenceSource.Unknown : FaultEvidenceSource.ExceptionAddressModuleRange,
             DisassemblyContext = string.Join(Environment.NewLine, output.Split('\n').Where(x => !string.IsNullOrEmpty(ParseInstructionLine(x.TrimEnd('\r')).Instruction))),
             CrashTime = ParseCrashTime(output),
-            SymbolsIncomplete = Regex.IsMatch(output, "symbols are wrong|symbol file could not be found|unable to load image|wrong_symbols", RegexOptions.IgnoreCase)
+            SymbolsIncomplete = Regex.IsMatch(output, "symbols are wrong|symbol file could not be found|unable to load image|wrong_symbols|unable to verify timestamp|symbols could not be loaded", RegexOptions.IgnoreCase)
         };
     }
 
@@ -298,7 +306,7 @@ public sealed class WinDbgOutputParser
     {
         var source = ExtractPrimaryStackText(output);
         var result = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        foreach (Match match in Regex.Matches(source, @"(?i)\b([a-z][a-z0-9_.-]{1,80})(?:!|\+0x[0-9a-f]+)"))
+        foreach (Match match in Regex.Matches(source, @"(?i)(?<![!\w.])([a-z][a-z0-9_.-]{1,80})(?:!|\+0x[0-9a-f]+)"))
         {
             var module = NormalizeModule(match.Groups[1].Value);
             if (string.IsNullOrWhiteSpace(module)) continue;
@@ -309,11 +317,10 @@ public sealed class WinDbgOutputParser
 
     private static string ExtractPrimaryStackText(string output)
     {
-        var sections = Regex.Matches(output, @"(?ims)^\s*STACK_TEXT:\s*(.*?)(?=^\s*[A-Z][A-Z0-9_ ]{2,}:|^\s*STACK_COMMAND:|\z)")
+        var sections = Regex.Matches(output, @"(?ims)^[ \t]*STACK_TEXT:[ \t]*(.*?)(?=^[ \t]*(?:[A-Z][A-Z0-9_]{2,}:|ITCHY_)|\z)")
             .Select(x => x.Groups[1].Value)
             .ToList();
-        sections.AddRange(Regex.Matches(output, @"(?ims)ITCHY_CONTEXT_STACK\s*(.*?)(?=ITCHY_CONTEXT_DISASSEMBLY|\z)")
-            .Select(x => x.Groups[1].Value));
+
         return sections.OrderByDescending(x => Regex.Matches(x, @"\w+!").Count).FirstOrDefault()?.Trim() ?? "";
     }
 
@@ -337,7 +344,7 @@ public sealed class WinDbgOutputParser
     {
         var match = Regex.Match(value ?? "", @"(?i)(?:0x)?([0-9a-f]{6,16})");
         if (!match.Success || !ulong.TryParse(match.Groups[1].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var parsed)) return "";
-        return $"0x{parsed.ToString($"X{width}", CultureInfo.InvariantCulture)}";
+        return $"0x{unchecked((uint)parsed).ToString($"X{width}", CultureInfo.InvariantCulture)}";
     }
 
     private static string NormalizeOptionalAddress(string value)
@@ -371,23 +378,30 @@ public sealed class WinDbgOutputParser
     private static string ModuleAtAddress(string output, string address)
     {
         if (!BugCheckKnowledgeBase.TryParseHex(address, out var ip) || ip == 0) return "";
-        foreach (Match m in Regex.Matches(output, @"(?im)^\s*([0-9a-f`]{8,17})\s+([0-9a-f`]{8,17})\s+([a-z][\w.-]*)(?:\s|$)"))
+        var loaded = Regex.Split(output, @"(?im)^[ \t]*Unloaded modules:", RegexOptions.IgnoreCase)[0];
+        var owner = "";
+        foreach (Match m in Regex.Matches(loaded, @"(?im)^[ \t]*([0-9a-f`]{8,17})[ \t]+([0-9a-f`]{8,17})[ \t]+([a-z][\w.-]*)(?=[ \t]*(?:\r?$|\(|[\w.-]+\.(?:sys|dll|exe)\b|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b|[0-9a-f]{8}\b))"))
         {
             if (BugCheckKnowledgeBase.TryParseHex(m.Groups[1].Value, out var start) &&
                 BugCheckKnowledgeBase.TryParseHex(m.Groups[2].Value, out var end) && start <= ip && ip < end)
-                return m.Groups[3].Value;
+            {
+                var name = m.Groups[3].Value;
+                if (owner.Length > 0 && !owner.Equals(name, StringComparison.OrdinalIgnoreCase)) return "";
+                owner = name;
+            }
         }
-        return "";
+        return owner;
     }
 
     public static DateTime? ParseCrashTime(string output)
     {
-        var match = Regex.Match(output, @"(?im)^Debug session time:\s*(.+?)\s*\(UTC\s*([+-])\s*(\d+):(\d+)\)");
+        var match = Regex.Match(output, @"(?im)^Debug session time:[ \t]*(.+?)\s*\(UTC(?:\s*([+-])\s*(\d{1,2}):([0-5]\d))?\)");
         if (!match.Success) return null;
         var timestamp = match.Groups[1].Value.Trim();
         if (!DateTime.TryParseExact(timestamp,
                 ["ddd MMM d HH:mm:ss.FFFFFFF yyyy", "ddd MMM d HH:mm:ss yyyy"],
                 CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out var date)) return null;
+        if (!match.Groups[2].Success) return DateTime.SpecifyKind(date, DateTimeKind.Utc).ToLocalTime();
         var offset = new TimeSpan(int.Parse(match.Groups[3].Value), int.Parse(match.Groups[4].Value), 0);
         if (match.Groups[2].Value == "-") offset = -offset;
         if (offset.Duration() > TimeSpan.FromHours(14)) return null;

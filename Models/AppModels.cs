@@ -10,6 +10,25 @@ public enum Severity
 
 public sealed record Finding(Severity Severity, string Title, string Cause, string Evidence, string Recommendation)
 {
+    public string ActionId { get; init; } = "";
+    public string ActionLabel => ActionId switch
+    {
+        "chkdsk-scan" => "Birimi tara (/scan)",
+        "dism-restore" => "Bileşen deposunu onar",
+        "dism-scan" => "DISM ile doğrula",
+        "sfc" => "Sistem dosyalarını onar",
+        "temp" => "Temizlik önizlemesi",
+        "devices" => "Aygıt Yöneticisi",
+        "services" => "Hizmetleri incele",
+        "crash-settings" => "Döküm ayarlarını aç",
+        "bsod" => "Mavi ekran analizini aç",
+        "memory" => "Bellek tanılama seçenekleri",
+        "update" => "Windows Update’i aç",
+        "protection" => "Koruma geçmişini aç",
+        "network" => "Ağ bağlantılarını aç",
+        _ => ""
+    };
+    public bool HasAction => ActionLabel.Length > 0;
     public int ConfidenceScore { get; init; } = 50;
     public string Correlation { get; init; } = "Tek veri kaynagi";
     public string Component { get; init; } = "Windows";

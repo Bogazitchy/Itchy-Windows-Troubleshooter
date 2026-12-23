@@ -38,7 +38,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private readonly DispatcherTimer _temperatureTimer = new() { Interval = TimeSpan.FromMinutes(1) };
     private CancellationTokenSource? _cts;
     private bool _temperatureRefreshRunning;
-    private string _systemStatus = "Taranmadi";
+    private string _systemStatus = "Taranmadı";
     private string _headerSummary = "Genel tarama baslatildiginda Windows kayitlari ve temel sistem durumu okunur.";
     private string _analysisSummary = "Tarama sonrasinda burada sade analiz sonucu gorunecek.";
     private string _blueScreenSummary = "Derin dump analizi henuz calistirilmadi.";
@@ -83,7 +83,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         _restorePointService = new RestorePointService(_commandRunner);
 
         Shortcuts = new ObservableCollection<ShortcutItem>(_shortcutService.GetShortcuts());
-        AdminStatus = IsAdministrator() ? "Yonetici izni: Var" : "Yonetici izni: Yok. Bazi onarimlar icin yonetici olarak calistirin.";
+        AdminStatus = IsAdministrator() ? "Yönetici izni: Var" : "Yönetici izni yok. Bazı kontroller ve onarımlar için yönetici olarak açın.";
         DataContext = this;
         ((FrameworkElement)Content).SizeChanged += (_, _) => PropertyChanged?.Invoke(this, new(nameof(IsCompactLayout)));
         if (initializeBackgroundServices) Loaded += MainWindow_Loaded;
@@ -109,7 +109,30 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     public ObservableCollection<ResourceMetricItem> ResourceMetrics { get; } = new();
     public ObservableCollection<RestorePointItem> RestorePoints { get; } = new();
     public ObservableCollection<ShortcutItem> Shortcuts { get; }
-    public List<RepairResult> RepairHistory { get; } = new();
+    public ObservableCollection<RepairResult> RepairHistory { get; } = new();
+    private string _repairStatus = "İşlemler bu bilgisayarda uygulanır. Önce bulguları ve sistem korumasını kontrol edin.";
+    public string RepairStatus { get => _repairStatus; set => SetField(ref _repairStatus, value); }
+    public bool IsLocalCase => !_externalCase;
+    public bool CanUseLocalActions => IsIdle && !_externalCase;
+    private string _findingQuery = "";
+    public string FindingQuery
+    {
+        get => _findingQuery;
+        set
+        {
+            SetField(ref _findingQuery, value);
+            RefreshFindingView();
+        }
+    }
+
+    public IEnumerable<Finding> FilteredFindings => Findings.Where(x => string.IsNullOrWhiteSpace(FindingQuery) ||
+        $"{x.Component} {x.Title} {x.Cause} {x.Evidence} {x.Recommendation}".Contains(FindingQuery.Trim(), StringComparison.OrdinalIgnoreCase));
+    public string FindingCountText => $"{FilteredFindings.Count()} / {Findings.Count} bulgu";
+    private void RefreshFindingView()
+    {
+        PropertyChanged?.Invoke(this, new(nameof(FilteredFindings)));
+        PropertyChanged?.Invoke(this, new(nameof(FindingCountText)));
+    }
 
     public string SystemStatus { get => _systemStatus; set => SetField(ref _systemStatus, value); }
     public string HeaderSummary { get => _headerSummary; set => SetField(ref _headerSummary, value); }
@@ -133,6 +156,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             _isBusy = value;
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsBusy)));
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsIdle)));
+            PropertyChanged?.Invoke(this, new(nameof(CanUseLocalActions)));
             PropertyChanged?.Invoke(this, new(nameof(CanCancel)));
         }
     }
@@ -234,12 +258,24 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     private async void StartScan_Click(object sender, RoutedEventArgs e)
     {
+        bool quick = sender is Button { Tag: "quick" };
+        bool deep = !quick && VerifyFiles.IsChecked == true;
+        if (deep && !IsAdministrator())
+        {
+            if (MessageBox.Show(this, "DISM ve SFC için programı yönetici olarak açmanız gerekiyor. Bu iki kontrol olmadan taramaya devam edilsin mi?",
+                "Sınırlı tarama", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+            deep = false;
+            VerifyFiles.IsChecked = false;
+        }
         await RunBusyAsync(async token =>
         {
             SetCaseMode(false);
+            Pages.SelectedIndex = 0;
             ClearScanData();
             AppendLog("Genel sistem taramasi basladi.");
-            var result = await _analysisService.RunGeneralScanAsync(token, sender is Button { Tag: "quick" });
+            SystemStatus = "Taranıyor";
+            HeaderSummary = "Sonuçlar bekleniyor";
+            var result = await Task.Run(() => _analysisService.RunGeneralScanAsync(token, quick, deep), token);
             ApplyResult(result);
         });
     }
@@ -289,6 +325,24 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private void SetCaseMode(bool external)
     {
         _externalCase = external;
+        PropertyChanged?.Invoke(this, new(nameof(IsLocalCase)));
+        PropertyChanged?.Invoke(this, new(nameof(CanUseLocalActions)));
+        RepairStatus = external ? "Haricî vaka açık. Bu bilgisayardaki onarımlar için önce yerel tarama başlatın." :
+            "İşlemler bu bilgisayarda uygulanır. Önce bulguları ve sistem korumasını kontrol edin.";
+        if (external)
+        {
+            Findings.Clear();
+            RefreshFindingView();
+            HeaderSummary = "Haricî vaka • Yerel onarımlar kapalı";
+            SystemStatus = "Haricî vaka";
+            CriticalCount = WarningCount = InfoCount = 0;
+            AnalysisSummary = "Haricî dosyalar inceleniyor.";
+        }
+        else if (SystemStatus == "Haricî vaka")
+        {
+            SystemStatus = "Taranmadı";
+            HeaderSummary = AnalysisSummary = "Yerel bulgular için kapsamlı tarama başlatın.";
+        }
         PropertyChanged?.Invoke(this, new(nameof(CaseStatus)));
     }
 
@@ -386,16 +440,14 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     private async void CreateRestorePoint_Click(object sender, RoutedEventArgs e)
     {
+        if (_externalCase || IsBusy) return;
         var answer = MessageBox.Show(
             "Geri yukleme noktasi olusturulacak. Bu islem yonetici izni ve Sistem Koruma'nin acik olmasini gerektirebilir.",
             "Onay",
             MessageBoxButton.OKCancel,
             MessageBoxImage.Information);
 
-        if (answer != MessageBoxResult.OK)
-        {
-            return;
-        }
+        if (answer != MessageBoxResult.OK || _externalCase) return;
 
         await RunBusyAsync(async token =>
         {
@@ -411,6 +463,31 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         _shortcutService.Open("SystemPropertiesProtection.exe");
     }
 
+    private void FindingAction_Click(object sender, RoutedEventArgs e)
+    {
+        if (!CanUseLocalActions || sender is not Button { DataContext: Finding item } button) return;
+        if (item.ActionId == "bsod") { Pages.SelectedItem = CrashPage; return; }
+        var command = item.ActionId switch
+        {
+            "devices" => "devmgmt.msc", "services" => "services.msc", "memory" => "mdsched.exe",
+            "network" => "ncpa.cpl", "update" => "ms-settings:windowsupdate",
+            "crash-settings" => "SystemPropertiesAdvanced.exe", "protection" => "windowsdefender://history",
+            _ => null
+        };
+        if (command is not null)
+        {
+            try { Process.Start(new ProcessStartInfo(command) { UseShellExecute = true }); }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message, "Windows aracı açılamadı"); }
+            return;
+        }
+        if (item.ActionId == "chkdsk-scan")
+        {
+            SelectedDrive = item.Component[^2..];
+            PropertyChanged?.Invoke(this, new(nameof(SelectedDrive)));
+        }
+        Repair_Click(button, e);
+    }
+
     private async void Repair_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not Button button || button.Tag is not string id)
@@ -418,12 +495,15 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             return;
         }
 
+        if (_externalCase || IsBusy) return;
         var plan = _repairService.GetPlan(id);
         if (plan is null)
         {
             return;
         }
 
+        var targetDrive = SelectedDrive;
+        Pages.SelectedItem = RepairPage;
         await RunBusyAsync(async token =>
         {
             await RefreshProtectionAsync();
@@ -440,14 +520,17 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                 AppendLog("Temizlik önizlemesi:\n" + manifest);
             }
             var warning = id == "network-reset" ? "\n\nIP/DNS yapılandırması önce yerel JSON dosyasına kaydedilecek. Uzak masaüstü/VPN bağlantısı kesilebilir; yedek otomatik geri yükleme değildir." : "";
-            var drive = id.StartsWith("chkdsk") ? $"\nSeçilen birim: {SelectedDrive}. Yalnız yerel NTFS desteklenir." : "";
+            var drive = id.StartsWith("chkdsk") ? $"\nSeçilen birim: {targetDrive}. Yalnız yerel NTFS desteklenir." : "";
             var message = $"{plan.Title}\n\n{plan.Description}\nRisk: {plan.Safety}\nSüre: {plan.Duration}\nYeniden başlatma: {plan.RestartNote}\n\nSistem koruma:\n{ProtectionStatus}{drive}{warning}{preview}\n\nDevam edilsin mi?";
             if (MessageBox.Show(this, message, "Onarım onayı", MessageBoxButton.OKCancel, MessageBoxImage.Warning) != MessageBoxResult.OK) return;
             token.ThrowIfCancellationRequested();
             SetCancellation(RepairService.CanCancel(id));
             AppendLog($"{plan.Title} başlatıldı.");
-            var result = await _repairService.RunAsync(id, token, SelectedDrive, manifest);
-            RepairHistory.Add(result);
+            RepairStatus = $"{plan.Title} çalışıyor…";
+            var result = await _repairService.RunAsync(id, token, targetDrive, manifest);
+            RepairStatus = $"{plan.Title} • {result.OutcomeText}\n{result.Output.Split('\n')[0]}\nÖnceki taramanın bulguları korunuyor. Güncel durum için yeniden tarayın.";
+            ScanStage = result.OutcomeText;
+            RepairHistory.Insert(0, result);
             AppendLog(result.Output);
             AppendLog($"{plan.Title}: {result.OutcomeText}. Çıkış kodu: {result.ExitCode}");
         });
@@ -662,12 +745,18 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
         catch (OperationCanceledException)
         {
-            ScanStage = "Tarama iptal edildi";
+            ScanStage = "İşlem iptal edildi";
+            if (Pages.SelectedItem == RepairPage) RepairStatus = ScanStage;
+            if (SystemStatus == "Taranıyor") SystemStatus = HeaderSummary = AnalysisSummary = ScanStage;
+            if (BlueScreenSummary.EndsWith("analiz ediliyor...", StringComparison.Ordinal)) BlueScreenSummary = ScanStage;
             AppendLog("Islem iptal edildi.");
         }
         catch (Exception ex)
         {
-            ScanStage = "Tarama hatayla durdu";
+            ScanStage = "İşlem hatayla durdu";
+            if (Pages.SelectedItem == RepairPage) RepairStatus = ex.Message;
+            if (SystemStatus == "Taranıyor") SystemStatus = HeaderSummary = AnalysisSummary = ScanStage;
+            if (BlueScreenSummary.EndsWith("analiz ediliyor...", StringComparison.Ordinal)) BlueScreenSummary = ScanStage;
             AppendLog($"Hata: {ex.Message}");
             MessageBox.Show(ex.Message, "Hata", MessageBoxButton.OK, MessageBoxImage.Error);
         }
@@ -746,12 +835,13 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         InfoCount = result.Findings.Count(x => x.Severity == Severity.Info);
         var strongRootCause = result.Findings.Any(x => x.IsRootCauseCandidate && x.Severity == Severity.Critical && x.ConfidenceScore >= 70);
         var reviewCandidate = result.Findings.Any(x => x.IsRootCauseCandidate && x.Severity is Severity.Critical or Severity.Warning && x.ConfidenceScore >= 55);
-        var hasActionableFinding = result.Findings.Any(x => x.Severity != Severity.Success);
-        SystemStatus = strongRootCause ? "Dikkat Gerekli" : reviewCandidate ? "Incelenmeli" : hasActionableFinding ? "Izlenmeli" : "Iyi";
+        var hasActionableFinding = result.Findings.Any(x => x.Severity is Severity.Warning or Severity.Critical);
+        SystemStatus = strongRootCause || CriticalCount > 0 ? "Dikkat Gerekli" : reviewCandidate ? "İncelenmeli" : hasActionableFinding ? "İzlenmeli" : result.ScanCoverage.Count == 0 || result.ScanCoverage.Any(x => x.Status != "Tamamlandi") ? "Eksik tarama" : "Bulgu yok";
         var coverageScore = result.ScanCoverage.Count == 0
             ? 0
             : (int)Math.Round(result.ScanCoverage.Sum(x => x.Status == "Tamamlandi" ? 1.0 : x.Status == "Kismi" ? 0.5 : 0) / result.ScanCoverage.Count * 100);
-        HeaderSummary = $"{CriticalCount} kritik bulgu, {WarningCount} uyari, {InfoCount} bilgi. Tarama kapsami %{coverageScore}.";
+        HeaderSummary = $"{CriticalCount} kritik bulgu, {WarningCount} uyarı, {InfoCount} bilgi. Tarama kapsamı %{coverageScore}.";
+        RefreshFindingView();
         AnalysisSummary = result.UserSummary;
         BlueScreenSummary = result.BlueScreenSummary;
         CrossDumpAnalysis = result.CrossDumpAnalysis;
@@ -776,6 +866,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private void ClearScanData()
     {
         Findings.Clear();
+        FindingQuery = "";
+        RefreshFindingView();
         BlueScreenItems.Clear();
         DumpAnalyses.Clear();
         EventItems.Clear();
@@ -796,6 +888,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private void ApplyBlueScreenResult(BlueScreenScanResult result)
     {
         BlueScreenSummary = result.Summary;
+        if (_externalCase) AnalysisSummary = CaseStatus + Environment.NewLine + result.Summary;
         CrossDumpAnalysis = result.CrossDumpAnalysis;
         foreach (var item in result.DumpAnalyses)
         {
@@ -815,7 +908,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         Dispatcher.Invoke(() =>
         {
             var stage = ResolveScanStage(text);
-            if (!string.IsNullOrWhiteSpace(stage))
+            if (_canCancel && !string.IsNullOrWhiteSpace(stage))
             {
                 ScanStage = stage;
             }
@@ -827,6 +920,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     private static string? ResolveScanStage(string text)
     {
+        if (text.StartsWith("Bütünlük denetimi", StringComparison.Ordinal)) return text;
         if (text.StartsWith("Dump ", StringComparison.Ordinal)) return text;
         if (text.Contains("Genel tarama", StringComparison.OrdinalIgnoreCase)) return "Tarama kaynaklari hazirlaniyor";
         if (text.Contains("Event Viewer", StringComparison.OrdinalIgnoreCase) || text.Contains("olay kayit", StringComparison.OrdinalIgnoreCase)) return "Olay kayitlari okunuyor";

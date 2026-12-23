@@ -11,7 +11,7 @@
 ![.NET](https://img.shields.io/badge/.NET-8-512BD4?style=for-the-badge)
 [![Downloads](https://img.shields.io/github/downloads/Bogazitchy/Itchy-Windows-Troubleshooter/total?style=for-the-badge)](https://github.com/Bogazitchy/Itchy-Windows-Troubleshooter/releases)
 
-[**v1.4.1 EXE indir**](https://github.com/Bogazitchy/Itchy-Windows-Troubleshooter/releases/download/v1.4.1/ITCHY-Windows-Troubleshooter-v1.4.1-win-x64.exe) · [Sürüm notları](docs/releases/v1.4.1.md) · [Hata bildir](https://github.com/Bogazitchy/Itchy-Windows-Troubleshooter/issues)
+[**v1.5.0 EXE indir**](https://github.com/Bogazitchy/Itchy-Windows-Troubleshooter/releases/download/v1.5.0/ITCHY-Windows-Troubleshooter-v1.5.0-win-x64.exe) · [Sürüm notları](docs/releases/v1.5.0.md) · [Hata bildir](https://github.com/Bogazitchy/Itchy-Windows-Troubleshooter/issues)
 
 </div>
 
@@ -23,13 +23,22 @@ ITCHY yalnızca bir stop code veya sürücü adı göstermez. Dump'ları karşı
 
 > Bir sürücünün stack'te bulunması suçlu olduğunu kanıtlamaz. `ntoskrnl.exe`, aktif kullanıcı uygulaması ve Kernel-Power 41 tek başına kök neden sayılmaz.
 
-## v1.4.1: Yeni Logo
+## v1.5.0 ile ilk tarama
 
-Resmî ITCHY logosu artık uygulamanın marka alanında, Ayarlar bölümünde, pencere/görev çubuğu simgesinde ve EXE dosyasında kullanılıyor. Şeffaf orijinal PNG korunur; Windows simgesi 16-256 piksel boyutlarını içerir.
+1. **Kapsamlı tarama** ile son 30 günün kayıtlarını, diskleri, hizmetleri, ağı ve mavi ekran dosyalarını inceleyin.
+2. Sistem dosyalarını da denetlemek için uygulamayı yönetici olarak açıp taramadan önce **DISM ve SFC ile derin kontrol** seçeneğini işaretleyin. Bu adım onarım başlatmaz.
+3. **Bulgular ve çözüm adımları** bölümünde bileşen veya hata kodu arayın. **Kanıtı göster** ile kaynağı inceleyin. Uygun bulgularda ilgili aracı doğrudan açabilirsiniz.
+4. Onarım yaptıysanız işlem sonucunu kontrol edin ve güncel bulgular için yeniden tarayın. Teknisyenle paylaşmak için **Raporu dışa aktar** seçeneğini kullanın.
 
-![Yeni logolu ITCHY arayüzü](docs/images/branding-v1.4.1.png)
+![v1.5.0 ana panelinde örnek SFC bulgusu ve onarım seçeneği](docs/images/dashboard-v1.5.0.png)
 
-## v1.4 Analiz ve Güvenlik Yenilikleri
+*Örnek test verisi. Kanıt puanı, arızanın gerçekleşme olasılığı değildir.*
+
+### Dump boş veya bozuksa
+
+ITCHY, Windows sistem günlüğündeki BugCheck 1001 kaydından durdurma kodunu okumayı dener. Örneğin `0x3B` kaydı, hata türünü belirlemeye yardımcı olur ancak hangi sürücünün sorumlu olduğunu göstermez. Okunamayan dosya tek başına mavi ekran kanıtı sayılmaz.
+
+## Teşhis ve güvenlik
 
 | Alan | İyileştirme |
 |---|---|
@@ -42,7 +51,7 @@ Resmî ITCHY logosu artık uygulamanın marka alanında, Ayarlar bölümünde, p
 | Onarım doğrulaması | Update adımları, servis durumu ve yeni geri yükleme noktası kimliği kontrol edilir; kısmi başarı ayrı gösterilir. |
 | Kullanılabilirlik | Hızlı/kapsamlı tarama, daraltılabilir işlem ayrıntıları, tek dışa aktarma düğmesi ve küçük pencere düzeni. |
 
-**44 otomatik test:** parser, korelasyon, süreç iptali, eşzamanlı çıktı, başarısız onarım, eksik veri ve WPF yerleşimi.
+**v1.5.0 için 87 otomatik test:** parser, korelasyon, süreç iptali, eşzamanlı çıktı, başarısız onarım, eksik veri ve WPF yerleşimi.
 
 ## Üç İnceleme Yolu
 
@@ -86,6 +95,7 @@ Haricî vaka raporuna analiz bilgisayarının envanteri, onarım geçmişi ve ca
 
 | Araç | Kontrol |
 |---|---|
+| SFC ve DISM | Onarım sonrasında sırasıyla `/verifyonly` ve `/ScanHealth` ile sonuç denetlenir. Doğrulama çıktısı rapora eklenir. |
 | CHKDSK | Hedef birim seçimi; /scan, /f ve /r ayrımı; yerel NTFS doğrulaması ve zamanlama dönüş kodu. |
 | Windows Update | Kritik adımlarda hata kontrolü, klasör değişimi doğrulaması, önceki servis durumlarını geri getirme girişimi. |
 | Ağ sıfırlama | Önce IP/DNS/adres/rota JSON yedeği; uzak bağlantının kesilebileceği uyarısı. |
@@ -96,7 +106,7 @@ Sonuçlar **başarılı / kısmen başarılı / başarısız / yeniden başlatma
 
 ## İndir ve Çalıştır
 
-1. [v1.4.1 release](https://github.com/Bogazitchy/Itchy-Windows-Troubleshooter/releases/tag/v1.4.1) sayfasından `ITCHY-Windows-Troubleshooter-v1.4.1-win-x64.exe` dosyasını indirin.
+1. [v1.5.0 release](https://github.com/Bogazitchy/Itchy-Windows-Troubleshooter/releases/tag/v1.5.0) sayfasından `ITCHY-Windows-Troubleshooter-v1.5.0-win-x64.exe` dosyasını indirin.
 2. EXE'yi çalıştırın. Self-contained Windows x64 paketi ayrı .NET kurulumu gerektirmez.
 3. Korunan dump'lar ve sistem onarımı için yönetici izni gerekebilir.
 4. WinDbg gerekli olduğunda mavi ekran sekmesinin vaka araçları menüsündeki kurulum seçeneğini kullanın.
@@ -104,7 +114,7 @@ Sonuçlar **başarılı / kısmen başarılı / başarısız / yeniden başlatma
 Release'teki `SHA256SUMS.txt` ile indirdiğiniz dosyanın bütünlüğünü kontrol edebilirsiniz:
 
 ```powershell
-Get-FileHash .\ITCHY-Windows-Troubleshooter-v1.4.1-win-x64.exe -Algorithm SHA256
+Get-FileHash .\ITCHY-Windows-Troubleshooter-v1.5.0-win-x64.exe -Algorithm SHA256
 ```
 
 Kod imzası bulunmadığında SmartScreen uyarısı görülebilir. Dosyayı yalnız bu deponun release sayfasından edinin; hash kontrolü dijital imzanın yerine geçmez.
@@ -136,6 +146,8 @@ Tek dosyalık çıktı: `bin\Release\single-file\ITCHY Windows Troubleshooter.ex
 | `Services/WinDbgOutputParser.cs` | Debugger alanları, register ve assembly |
 | `Services/DumpCorrelationService.cs` | Kural tabanlı karşılaştırmalı teşhis |
 | `Services/EventCollectionService.cs` | Olay toplama ve sorgu kapsamı |
+| `Services/EventDiagnosisService.cs` | Olay kayıtlarından bulgu üretimi |
+| `Services/ExtendedWindowsChecks.cs` | Ağ ve isteğe bağlı bütünlük kontrolleri |
 | `Services/CommandRunner.cs` | Süreç yaşam döngüsü ve iptal politikası |
 | `Services/ReportService.cs` | HTML/TXT raporları |
 | `Tests/` | Otomatik doğrulama senaryoları |

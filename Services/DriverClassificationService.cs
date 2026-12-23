@@ -12,25 +12,31 @@ public sealed class DriverClassificationService
         "nt", "ntoskrnl", "ntkrnlmp", "ntkrnlpa", "ntkrpamp", "hal", "kd", "Wdf01000",
         "fltmgr", "storport", "stornvme", "storahci", "ndis", "tcpip", "CLASSPNP", "disk",
         "partmgr", "volmgr", "NTFS", "Fs_Rec", "CI", "dxgkrnl", "watchdog", "win32kfull",
-        "win32kbase", "memory_corruption", "hardware"
+        "win32kbase", "memory_corruption", "hardware", "unknown", "unknown_module", "authenticamd", "genuineintel",
+        "WdFilter", "NETIO", "fwpkclnt", "wfplwfs", "afd", "vwififlt", "ndiswan", "dxgmms1", "dxgmms2",
+        "USBXHCI", "USBHUB3", "ucx01000", "ACPI", "pci", "pdc", "HIDCLASS", "kbdclass", "mouclass",
+        "portcls", "ks", "volsnap", "fvevol", "vmbus", "vmswitch", "hvix64", "hvax64", "win32k", "rdyboost"
     };
 
     private static readonly DriverRule[] Rules =
     {
         new(@"^nvlddmkm$", "NVIDIA Display Driver", "Graphics", RootCauseCategory.GraphicsDriver),
-        new(@"^amdkmdag$|^atikmdag$", "AMD Display Driver", "Graphics", RootCauseCategory.GraphicsDriver),
-        new(@"^igdkmd(?:32|64)$|^igfx", "Intel Graphics Driver", "Graphics", RootCauseCategory.GraphicsDriver),
+        new(@"^(?:amdkmdag|atikmdag|atikmpag|amdkmdap)$", "AMD Display Driver", "Graphics", RootCauseCategory.GraphicsDriver),
+        new(@"^igdkmd(?:32|64|n64|nd64)$|^igfx", "Intel Graphics Driver", "Graphics", RootCauseCategory.GraphicsDriver),
         new(@"^vgk$", "Riot Vanguard", "Security/AntiCheat", RootCauseCategory.SecurityOrAntiCheatDriver),
         new(@"^BEDaisy$", "BattlEye", "Security/AntiCheat", RootCauseCategory.SecurityOrAntiCheatDriver),
         new(@"^EasyAntiCheat", "Easy Anti-Cheat", "Security/AntiCheat", RootCauseCategory.SecurityOrAntiCheatDriver),
         new(@"^eaanticheat", "EA AntiCheat", "Security/AntiCheat", RootCauseCategory.SecurityOrAntiCheatDriver),
         new(@"^RTKVHD64$", "Realtek Audio", "Audio", RootCauseCategory.KernelDriverConflict),
+        new(@"^iaStor(?:AC|AVC|VD|A|V)$", "Intel Rapid Storage", "Storage", RootCauseCategory.Storage),
+        new(@"^secnvme$", "Samsung NVMe", "Storage", RootCauseCategory.Storage),
+        new(@"^(?:wintun|wireguard)$", "VPN ağ tüneli", "NetworkFilter", RootCauseCategory.NetworkDriver),
         new(@"^Netwtw", "Intel Wi-Fi", "Network", RootCauseCategory.NetworkDriver),
         new(@"^rt640x64$", "Realtek Ethernet", "Network", RootCauseCategory.NetworkDriver),
         new(@"^WinDivert", "WinDivert Network Filter", "NetworkFilter", RootCauseCategory.NetworkDriver),
         new(@"SteelSeries.*Sonar|^SS.*VAD", "SteelSeries Sonar Virtual Audio", "VirtualAudio", RootCauseCategory.KernelDriverConflict),
-        new(@"^asw|^avp|^klif|^WdFilter$", "Security Filter Driver", "Security", RootCauseCategory.SecurityOrAntiCheatDriver),
-        new(@"^VBox|^vmnet|^vmusb|^hv", "Virtualization Driver", "Virtualization", RootCauseCategory.KernelDriverConflict)
+        new(@"^asw|^avp|^klif", "Security Filter Driver", "Security", RootCauseCategory.SecurityOrAntiCheatDriver),
+        new(@"^VBox|^vmnet|^vmusb", "Virtualization Driver", "Virtualization", RootCauseCategory.KernelDriverConflict)
     };
 
     public IReadOnlyList<StackDriverEvidence> BuildEvidence(ParsedDebuggerOutput parsed, bool allowLocalMetadata = false)
@@ -44,6 +50,7 @@ public sealed class DriverClassificationService
         return modules
             .Select(NormalizeDriverName)
             .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(module => module.EndsWith(".sys", StringComparison.OrdinalIgnoreCase))
             .Select(module => Build(module, parsed, allowLocalMetadata))
             .Where(x => x.IsThirdParty)
             .OrderByDescending(x => x.DirectFault)
@@ -103,11 +110,11 @@ public sealed class DriverClassificationService
         var occurrences = parsed.StackModuleOccurrences
             .Where(x => SameModule(x.Key, normalized))
             .Sum(x => x.Value);
-        var thirdParty = !isMicrosoft && (rule is not null || normalized.EndsWith(".sys", StringComparison.OrdinalIgnoreCase));
+        var thirdParty = !isMicrosoft && (rule is not null || direct || probable || parsed.ImageName.EndsWith(".sys", StringComparison.OrdinalIgnoreCase) && image || parsed.StackModuleOccurrences.Keys.Any(k => k.EndsWith(".sys", StringComparison.OrdinalIgnoreCase) && SameModule(k, normalized)));
         return new StackDriverEvidence(
             normalized,
             rule?.DisplayName ?? normalized,
-            rule?.Category ?? "ThirdPartyKernelDriver",
+            rule?.Category ?? "Üreticisi doğrulanmamış sürücü",
             occurrences,
             direct,
             probable,
@@ -136,7 +143,7 @@ public sealed class DriverClassificationService
 
     private static string NormalizeDriverName(string value)
     {
-        var token = Regex.Match(value ?? "", @"(?i)\b[a-z0-9_.-]+(?:\.sys|\.dll|\.exe)?\b").Value;
+        var token = Regex.Match(Path.GetFileName(value ?? ""), @"^[\w-]+(?:\.[\w-]+)*").Value;
         if (string.IsNullOrWhiteSpace(token)) return "";
         var identity = Identity(token);
         return token.Contains('.') ? token : identity + ".sys";

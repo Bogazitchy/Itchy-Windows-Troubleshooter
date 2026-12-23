@@ -149,51 +149,22 @@ public sealed class AdvancedDumpAnalysisService
                 }
             }
 
-            analysisStatus = commandResult.Success || HasAnalysisFields(rawOutput)
+            analysisStatus = HasAnalysisFields(rawOutput)
                 ? HasSymbolProblems(rawOutput) ? "Tamamlandi - bazi semboller eksik" : "Tamamlandi"
                 : commandResult.ExitCode == -1 ? "Zaman asimi" : "Debugger dump'i tam cozumleyemedi";
         }
 
         var parsed = _parser.Parse(rawOutput);
         if (parsed.CrashTime.HasValue) correlated = GetCorrelatedEvents(parsed.CrashTime.Value, contextEvents);
-        if (string.IsNullOrWhiteSpace(parsed.BugCheckCode) && !string.IsNullOrWhiteSpace(integrity.BugCheckCode))
+        if (!integrity.CanAttemptDebugger) analysisStatus = "Analiz yapılamadı: " + integrity.Status;
+        if (integrity.BugCheckCode.Length > 0 &&
+            (parsed.BugCheckCode.Length == 0 || (parsed.BugCheckCode == integrity.BugCheckCode && parsed.BugCheckArguments.Count == 0)))
         {
-            parsed = parsed with
-            {
-                BugCheckCode = integrity.BugCheckCode,
-                Parameters = integrity.BugCheckParameters,
-                BugCheckArguments = ParseHeaderArguments(integrity.BugCheckParameters)
-            };
-        }
-        if (string.IsNullOrWhiteSpace(parsed.ExceptionCode))
-        {
-            var inferredException = BugCheckKnowledgeBase.InferExceptionCode(parsed.BugCheckCode, parsed.BugCheckArguments);
-            if (!string.IsNullOrWhiteSpace(inferredException))
-            {
-                parsed = parsed with
-                {
-                    ExceptionCode = inferredException,
-                    ExceptionName = inferredException.Equals("0xC0000005", StringComparison.OrdinalIgnoreCase) ? "Access Violation" : "",
-                    MemoryCorruptionIndicators = inferredException.Equals("0xC0000005", StringComparison.OrdinalIgnoreCase)
-                        ? [.. parsed.MemoryCorruptionIndicators, "0xC0000005 Access Violation"]
-                        : parsed.MemoryCorruptionIndicators
-                };
-            }
-        }
-        if (string.IsNullOrWhiteSpace(parsed.AccessType) || string.IsNullOrWhiteSpace(parsed.AttemptedAddress))
-        {
-            parsed = parsed with
-            {
-                AccessType = string.IsNullOrWhiteSpace(parsed.AccessType)
-                    ? BugCheckKnowledgeBase.InferAccessType(parsed.BugCheckCode, parsed.BugCheckArguments)
-                    : parsed.AccessType,
-                AttemptedAddress = string.IsNullOrWhiteSpace(parsed.AttemptedAddress)
-                    ? BugCheckKnowledgeBase.InferAttemptedAddress(parsed.BugCheckCode, parsed.BugCheckArguments)
-                    : parsed.AttemptedAddress
-            };
+            parsed = _parser.Parse($"BUGCHECK_CODE: {integrity.BugCheckCode}\n{integrity.BugCheckParameters}\n{rawOutput}");
+            analysisStatus += " (başlık bilgisi kullanıldı)";
         }
         var bugCheck = DescribeBugCheck(parsed.BugCheckCode);
-        var component = ResolveSuspectedComponent(parsed, bugCheck);
+        var component = ResolveSuspectedComponent(parsed, bugCheck, context.AllowLocalData);
         var caseDriver = context.CaseDrivers.FirstOrDefault(x => x.DeviceName.Equals(component, StringComparison.OrdinalIgnoreCase));
         var componentDetails = context.AllowLocalData
             ? "Yerel dosya; çökme anındaki sürüm olmayabilir. " + _driverClassifier.GetMetadata(component)
@@ -203,10 +174,26 @@ public sealed class AdvancedDumpAnalysisService
         var isExplicitThirdParty = IsExplicitThirdParty(component, componentDetails);
         var confidence = DetermineConfidence(parsed, bugCheck, component, isExplicitThirdParty, correlated);
         if (thirdPartyDrivers.Any(x => x.DirectFault)) confidence = parsed.SymbolsIncomplete ? "Orta" : "Yuksek";
+        if (!integrity.CanAttemptDebugger || rawOutput.Length == 0) confidence = "Dusuk";
         if (HasSymbolProblems(rawOutput)) confidence = DowngradeConfidence(confidence);
         var rootCause = BuildRootCause(parsed, bugCheck, component, confidence, integrity);
         var evidence = BuildEvidence(parsed, integrity, correlated);
         var recommendation = BuildRecommendation(bugCheck, component, componentDetails, thirdPartyDrivers.Any(x => x.DirectFault) && !parsed.SymbolsIncomplete);
+        if (!integrity.CanAttemptDebugger)
+            recommendation = "Erişim iznini ve kaynak boyutunu kontrol edin. Dökümü yeniden aktarın; kaynak sistemde çekirdek dökümü, disk alanı ve sayfalama dosyası ayarlarını doğrulayın.";
+        else
+        {
+            recommendation += parsed.BugCheckCode switch
+            {
+                "0x124" => " WinDbg: !errrec ile P2 kaydını çözün; WHEA-Logger ile karşılaştırın.",
+                "0x9F" when BugCheckKnowledgeBase.TryParseHex(parsed.BugCheckArguments.FirstOrDefault() ?? "", out var kind) && kind == 3
+                    => " WinDbg: !irp ile P4 isteğini, !devstack ile P2 aygıt zincirini inceleyin.",
+                "0x133" => " DPC/ISR sürelerini Windows Performance Analyzer ile karşılaştırın.",
+                "0x50" or "0xD1" or "0xA" => " WinDbg: P1 için !pte ve !pool sonuçlarını komut ve yığınla karşılaştırın.",
+                _ => " WinDbg ile !analyze -v ve kv çıktısını ikinci bir dökümle karşılaştırın."
+            };
+            recommendation += " Tek değişiklikten sonra aynı yükte tekrar deneyin; yeni döküm ve olay kayıtlarını kontrol edin.";
+        }
         var registerSummary = parsed.Registers.Count == 0
             ? ""
             : string.Join("  ", parsed.Registers.Select(x => $"{x.Key}={x.Value}"));
@@ -220,7 +207,7 @@ public sealed class AdvancedDumpAnalysisService
             info.Name,
             info.FullName,
             parsed.CrashTime,
-            FormatSize(info.Length),
+            info.Exists ? FormatSize(info.Length) : "Bilinmiyor",
             integrity.Status,
             analysisStatus,
             parsed.BugCheckCode,
@@ -381,9 +368,9 @@ public sealed class AdvancedDumpAnalysisService
             relevant.Any(x => IsDisplayProvider(x.Provider)));
     }
 
-    private string ResolveSuspectedComponent(ParsedDebuggerOutput parsed, BugCheckDescription bugCheck)
+    private string ResolveSuspectedComponent(ParsedDebuggerOutput parsed, BugCheckDescription bugCheck, bool allowLocal)
     {
-        var driverEvidence = _driverClassifier.BuildEvidence(parsed);
+        var driverEvidence = _driverClassifier.BuildEvidence(parsed, allowLocal);
         var directDriver = driverEvidence.FirstOrDefault(x => x.DirectFault);
         if (directDriver is not null) return directDriver.DriverName;
 
@@ -401,12 +388,6 @@ public sealed class AdvancedDumpAnalysisService
             !_driverClassifier.IsFramework(explicitComponent))
         {
             return explicitComponent;
-        }
-
-        var stackDriver = driverEvidence.FirstOrDefault();
-        if (stackDriver is not null)
-        {
-            return stackDriver.DriverName;
         }
 
         return parsed.BugCheckCode.ToUpperInvariant() switch
@@ -451,7 +432,7 @@ public sealed class AdvancedDumpAnalysisService
 
         if (parsed.FaultEvidenceSource != FaultEvidenceSource.Unknown && SameModule(component, parsed.FaultingModule) && !GenericComponents.Contains(component))
         {
-            return $"Bu dump'ın doğrulanmış exception adresi {component} modül aralığındadır. Bu nedenle surucu bu dump icin guclu birincil suphelidir. {bugCheck.Explanation} Guven: {confidence}.";
+            return $"Komut adresi {parsed.FaultingAddress}, {component} aralığında. Bu konum önceki veri bozulmasını dışlamaz. {bugCheck.Explanation} Guven: {confidence}.";
         }
 
         if (!string.IsNullOrWhiteSpace(parsed.ProbablyCausedBy) && SameModule(component, parsed.ProbablyCausedBy))
@@ -540,25 +521,31 @@ public sealed class AdvancedDumpAnalysisService
             var marker = Encoding.ASCII.GetString(header[4..8]);
             if (signature == "MDMP")
             {
+                var streams = BinaryPrimitives.ReadUInt32LittleEndian(header[8..]);
+                var directory = BinaryPrimitives.ReadUInt32LittleEndian(header[12..]);
+                if (streams == 0 || directory < 32 || directory + 12L * streams > info.Length)
+                    return new DumpIntegrity("MDMP dizini eksik veya geçersiz", false, "", "");
                 return new DumpIntegrity($"Gecerli minidump basligi (MDMP), {FormatSize(info.Length)}", true, "", "");
             }
 
             if (signature == "PAGE" && (marker == "DUMP" || marker == "DU64"))
             {
+                if (read < header.Length || info.Length <= (marker == "DU64" ? 8192 : 4096))
+                    return new DumpIntegrity("Çekirdek dökümü kesilmiş", false, "", "");
                 var headerBugCheck = ReadKernelHeaderBugCheck(header[..read], marker == "DU64");
                 return new DumpIntegrity(
                     $"Gecerli kernel dump basligi ({signature}{marker}), {FormatSize(info.Length)}",
                     true,
-                    headerBugCheck.Code,
+                    headerBugCheck.Code is "0x0" or "0x45474150" ? "" : headerBugCheck.Code,
                     headerBugCheck.Parameters);
             }
 
             if (signature == "PAGE")
             {
-                return new DumpIntegrity($"Kernel dump benzeri baslik ({signature}{marker}), debugger dogrulamasi gerekli", true, "", "");
+                return new DumpIntegrity($"Kernel dump benzeri baslik ({signature}{marker}), işaret geçersiz", false, "", "");
             }
 
-            return new DumpIntegrity($"Bilinmeyen dump basligi ({SanitizeHeader(header[..8])}); dosya bozuk olabilir", true, "", "");
+            return new DumpIntegrity($"Bilinmeyen dump basligi ({SanitizeHeader(header[..8])}); dosya bozuk olabilir", false, "", "");
         }
         catch (UnauthorizedAccessException)
         {
@@ -711,14 +698,10 @@ public sealed class AdvancedDumpAnalysisService
                output.Contains("unable to load image", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsBugCheckEvent(EventRecordItem item)
-    {
-        return item.Id == 1001 &&
-               (item.Provider.Contains("BugCheck", StringComparison.OrdinalIgnoreCase) ||
-                item.Provider.Contains("SystemErrorReporting", StringComparison.OrdinalIgnoreCase) ||
-                item.Message.Contains("bugcheck", StringComparison.OrdinalIgnoreCase) ||
-                item.Message.Contains("hata denetimi", StringComparison.OrdinalIgnoreCase));
-    }
+    internal static bool IsBugCheckEvent(EventRecordItem item) =>
+        item.Id == 1001 && item.LogName.Equals("System", StringComparison.OrdinalIgnoreCase) &&
+        (item.Provider.Equals("BugCheck", StringComparison.OrdinalIgnoreCase) ||
+         item.Provider.EndsWith("SystemErrorReporting", StringComparison.OrdinalIgnoreCase));
 
     private static bool IsBlueScreenContextEvent(EventRecordItem item)
     {

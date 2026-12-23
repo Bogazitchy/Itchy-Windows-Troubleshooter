@@ -19,7 +19,7 @@ public sealed class DumpCorrelationService
             .ThenBy(x => x.Title)
             .ToList();
         var summary = BuildSummary(dumps);
-        var commonPattern = BuildCommonPattern(dumps);
+        var commonPattern = BuildCommonPattern(dumps, patterns);
         var diagnosis = BuildDiagnosis(dumps, candidates);
         var evidenceSummary = string.Join(Environment.NewLine, patterns.Select(x => $"- {x.Evidence}"));
         var interpretation = string.Join(Environment.NewLine, patterns.Select(x => $"- {x.Interpretation}"));
@@ -43,11 +43,20 @@ public sealed class DumpCorrelationService
     private static IReadOnlyList<RecurringPattern> BuildPatterns(IReadOnlyList<DumpAnalysisItem> dumps)
     {
         var patterns = new List<RecurringPattern>();
+        foreach (var group in dumps.SelectMany(d => new[] { d.FailureIdHash, d.FailureBucket, d.SymbolName }
+                     .Where(s => !string.IsNullOrWhiteSpace(s) && !s.Equals("Bilinmiyor", StringComparison.OrdinalIgnoreCase))
+                     .Distinct(StringComparer.OrdinalIgnoreCase).Select(s => (Dump: d, Key: s)))
+                 .GroupBy(x => x.Key, StringComparer.OrdinalIgnoreCase)
+                 .Where(g => g.Count() >= 2).OrderByDescending(g => g.Count()).Take(5))
+            patterns.Add(new("Tekrarlayan imza",
+                $"{group.Count()}/{dumps.Count} döküm: {group.Key} ({string.Join(", ", group.Take(3).Select(x => x.Dump.FileName))}).",
+                "Aynı imza karşılaştırmayı kolaylaştırır; tek başına ortak nedeni doğrulamaz."));
+
         var exceptionGroups = dumps.Where(x => !string.IsNullOrWhiteSpace(x.ExceptionCode))
             .GroupBy(x => x.ExceptionCode, StringComparer.OrdinalIgnoreCase)
             .OrderByDescending(x => x.Count())
             .ToList();
-        foreach (var group in exceptionGroups.Where(x => x.Count() >= 2 || dumps.Count == 1))
+        foreach (var group in exceptionGroups.Where(x => x.Count() >= 2))
         {
             var name = group.Select(x => x.ExceptionName).FirstOrDefault(x => !string.IsNullOrWhiteSpace(x)) ?? "Exception";
             patterns.Add(new RecurringPattern(
@@ -81,35 +90,31 @@ public sealed class DumpCorrelationService
                 "PROCESS_NAME yalnizca cokme aninda aktif islemdir; farkli uygulamalarda ayni sorun sinifi tek bir kullanici uygulamasini zayif kok neden yapar."));
         }
 
-        var directDrivers = dumps.SelectMany(x => x.ImportantThirdPartyDrivers)
-            .Where(x => x.DirectFault)
-            .GroupBy(x => x.DriverName, StringComparer.OrdinalIgnoreCase)
-            .OrderByDescending(x => x.Count());
-        foreach (var group in directDrivers)
+        foreach (var group in Drivers(dumps))
         {
-            patterns.Add(new RecurringPattern(
-                "Dogrudan faulting surucu",
-                $"{group.Count()} dump'in faulting instruction/module kaniti {group.Key} icinde.",
-                $"{group.First().DisplayName} bu dumplar icin guclu yazilimsal suphelidir; diger dumplarla korelasyon yine gereklidir."));
+            var driver = group.First().Driver;
+            var direct = group.Count(x => x.Driver.DirectFault);
+            var frames = group.Sum(x => x.Driver.StackOccurrences);
+            patterns.Add(new("Sürücü rolü",
+                $"{driver.DriverName} ({driver.DisplayName}, {driver.Category}): {group.Count()}/{dumps.Count} döküm, {frames} yığın karesi, {direct} adres eşleşmesi. " +
+                string.Join("; ", group.Take(4).Select(x => $"{x.Dump.FileName}: {Role(x.Driver)}{(x.Dump.SymbolsIncomplete ? " (eksik sembol)" : "")}")),
+                direct == 0 ? "Adres doğrulaması yok; yığın veya isim tek başına neden değildir."
+                    : "Hata konumu önceki bir bellek bozulmasının sonucu da olabilir."));
         }
-
-        var stackDrivers = dumps.SelectMany(x => x.ImportantThirdPartyDrivers)
-            .GroupBy(x => x.DriverName, StringComparer.OrdinalIgnoreCase)
-            .Select(x => new { Driver = x.Key, Dumps = x.Count(), Occurrences = x.Sum(y => y.StackOccurrences), Sample = x.First() })
-            .Where(x => x.Occurrences >= 2)
-            .OrderByDescending(x => x.Occurrences);
-        foreach (var item in stackDrivers.Take(5))
-        {
-            patterns.Add(new RecurringPattern(
-                "Ucuncu parti stack surucusu",
-                $"{item.Driver} {item.Dumps} dump'ta, stack uzerinde toplam {item.Occurrences} kez goruluyor.",
-                item.Sample.DirectFault || item.Sample.ProbablyCausedBy
-                    ? "Surucu dogrudan kanitla destekleniyor."
-                    : "Stack varligi tek basina sucluluk kaniti degildir; ikincil supheli ve izolasyon adayi olarak degerlendirilir."));
-        }
-
         return patterns;
     }
+
+    private static string Role(StackDriverEvidence d) => d.DirectFault ? "hata adresi"
+        : d.ProbablyCausedBy ? "WinDbg tahmini" : d.IsImageName || d.IsModuleName ? "IMAGE/MODULE" : "yalnız yığın";
+
+    private static IEnumerable<IGrouping<string, (DumpAnalysisItem Dump, StackDriverEvidence Driver)>> Drivers(IReadOnlyList<DumpAnalysisItem> dumps) =>
+        dumps.SelectMany(d => d.ImportantThirdPartyDrivers.Where(x => x.IsThirdParty)
+            .OrderByDescending(x => x.DirectFault).ThenByDescending(x => x.ProbablyCausedBy)
+            .DistinctBy(x => x.DriverName, StringComparer.OrdinalIgnoreCase).Select(x => (Dump: d, Driver: x)))
+            .GroupBy(x => x.Driver.DriverName, StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(g => g.Count(x => x.Driver.DirectFault && !x.Dump.SymbolsIncomplete))
+            .ThenByDescending(g => g.Count(x => x.Driver.DirectFault || x.Driver.ProbablyCausedBy))
+            .ThenByDescending(g => g.Count());
 
     private static Dictionary<RootCauseCategory, CategoryScore> ScoreCategories(
         IReadOnlyList<DumpAnalysisItem> dumps,
@@ -124,20 +129,15 @@ public sealed class DumpCorrelationService
 
         foreach (var dump in dumps)
         {
-            var graphics = dump.ImportantThirdPartyDrivers.Where(x => x.Category == "Graphics").ToList();
-            if (graphics.Any(x => x.DirectFault)) Add(scores, RootCauseCategory.GraphicsDriver, dump.SymbolsIncomplete ? 45 : 80, $"{dump.FileName}: doğrulanmış adres {graphics.First(x => x.DirectFault).DriverName} modül aralığında. Sembol eksik: {dump.SymbolsIncomplete}.", dump.SymbolsIncomplete ? "gpu.address.symbols-missing" : "gpu.address.verified");
-            else if (graphics.Any(x => x.ProbablyCausedBy)) Add(scores, RootCauseCategory.GraphicsDriver, 40, $"{dump.FileName}: WinDbg Probably caused by GPU surucusunu gosteriyor.");
-            else if (graphics.Any(x => x.IsImageName || x.IsModuleName)) Add(scores, RootCauseCategory.GraphicsDriver, 25, $"{dump.FileName}: IMAGE_NAME/MODULE_NAME GPU surucusu.");
-            else if (graphics.Count > 0) Add(scores, RootCauseCategory.GraphicsDriver, 8, $"{dump.FileName}: GPU surucusu stack'te mevcut.");
             if (BugCheckKnowledgeBase.IsVideoBugCheck(dump.BugCheckCode)) Add(scores, RootCauseCategory.GraphicsDriver, 35, $"{dump.FileName}: {dump.BugCheckCode} video bugcheck ailesinde.");
 
             if (dump.MemoryCorruptionIndicators.Count > 0) Add(scores, RootCauseCategory.MemoryInstability, 3, $"{dump.FileName}: {string.Join(", ", dump.MemoryCorruptionIndicators.Take(2))}.");
             if (dump.InvalidPointerIndicators.Count > 0) Add(scores, RootCauseCategory.MemoryInstability, 7, $"{dump.FileName}: debugger kanitli gecersiz pointer deseni.");
             if (BugCheckKnowledgeBase.IsMemoryBugCheck(dump.BugCheckCode)) Add(scores, RootCauseCategory.MemoryInstability, 20, $"{dump.FileName}: bellek bozulmasi bugcheck ailesi.");
-            if (BugCheckKnowledgeBase.IsCpuOrHardwareBugCheck(dump.BugCheckCode))
+            if (BugCheckKnowledgeBase.NormalizeCode(dump.BugCheckCode) is "0x124" or "0x101" or "0x12B")
             {
-                Add(scores, RootCauseCategory.CpuInstability, 28, $"{dump.FileName}: CPU/donanim bugcheck ailesi.");
-                Add(scores, RootCauseCategory.Hardware, 20, $"{dump.FileName}: donanim sinifi stop code.");
+                if (BugCheckKnowledgeBase.NormalizeCode(dump.BugCheckCode) == "0x101") Add(scores, RootCauseCategory.CpuInstability, 28, $"{dump.FileName}: CPU/donanim bugcheck ailesi.");
+                Add(scores, RootCauseCategory.Hardware, 40, $"{dump.FileName}: {dump.BugCheckCode} donanım yolu; bileşen belirsiz.");
             }
             if (BugCheckKnowledgeBase.IsStorageBugCheck(dump.BugCheckCode)) Add(scores, RootCauseCategory.Storage, 35, $"{dump.FileName}: depolama bugcheck ailesi.");
             if (dump.BugCheckCode.Equals("0x9F", StringComparison.OrdinalIgnoreCase) || dump.BugCheckCode.Equals("0x14F", StringComparison.OrdinalIgnoreCase))
@@ -145,11 +145,32 @@ public sealed class DumpCorrelationService
                 Add(scores, RootCauseCategory.Power, 35, $"{dump.FileName}: guc durumu/watchdog bugcheck ailesi.");
             }
 
-            foreach (var driver in dump.ImportantThirdPartyDrivers)
+        }
+
+        foreach (var group in Drivers(dumps))
+        {
+            var best = group.OrderByDescending(x => x.Driver.DirectFault && !x.Dump.SymbolsIncomplete)
+                .ThenByDescending(x => x.Driver.DirectFault).ThenByDescending(x => x.Driver.ProbablyCausedBy)
+                .ThenByDescending(x => x.Driver.IsImageName || x.Driver.IsModuleName).First();
+            var driver = best.Driver;
+            var category = driver.Category switch
             {
-                if (driver.Category is "Security/AntiCheat" or "Security") Add(scores, RootCauseCategory.SecurityOrAntiCheatDriver, driver.DirectFault ? 40 : 12, $"{driver.DriverName} kernel guvenlik/anti-cheat surucusu aktif.");
-                if (driver.Category is "Network" or "NetworkFilter") Add(scores, RootCauseCategory.NetworkDriver, driver.DirectFault ? 40 : 10, $"{driver.DriverName} ag/filter stack'inde.");
-            }
+                "Graphics" => RootCauseCategory.GraphicsDriver,
+                "Network" or "NetworkFilter" => RootCauseCategory.NetworkDriver,
+                "Storage" => RootCauseCategory.Storage,
+                "Security" or "Security/AntiCheat" => RootCauseCategory.SecurityOrAntiCheatDriver,
+                _ => RootCauseCategory.KernelDriverConflict
+            };
+            var verified = group.Count(x => x.Driver.DirectFault && !x.Dump.SymbolsIncomplete);
+            var weight = verified > 0 ? 80 : driver.DirectFault ? 45 : driver.ProbablyCausedBy ? 35
+                : driver.IsImageName || driver.IsModuleName ? 22 : 0;
+            var score = scores[category];
+            if (weight == 0 || weight <= score.DriverWeight) continue;
+            score.DriverWeight = weight;
+            score.Driver = driver.DriverName;
+            score.Evidence.Insert(0, $"{best.Dump.FileName}: {driver.DriverName} ({driver.DisplayName}), {Role(driver)} { (driver.DirectFault ? best.Dump.FaultingAddress : "") }; sembol eksikliği bildirilmeden adres eşleşmesi {verified}/{dumps.Count}.");
+            score.Rules.Add(verified > 0 ? category == RootCauseCategory.GraphicsDriver ? "gpu.address.verified" : "driver.address.verified"
+                : driver.DirectFault ? "driver.address.symbols-missing" : "driver.hint");
         }
 
         if (exceptionAv >= 2)
@@ -164,10 +185,6 @@ public sealed class DumpCorrelationService
             Add(scores, RootCauseCategory.MemoryInstability, 12, "Ayni bellek erisim sinifi farkli process'lerde olustu.");
             if (distinctDrivers.Count >= 2) Add(scores, RootCauseCategory.KernelDriverConflict, 14, "Farkli kullanici process'lerinde ortak kernel sorun sinifi.");
         }
-        if (distinctDrivers.Count >= 2) Add(scores, RootCauseCategory.KernelDriverConflict, 20, $"{distinctDrivers.Count} farkli ucuncu parti kernel surucusu crash stack'lerinde.");
-        if (distinctDrivers.Count >= 4) Add(scores, RootCauseCategory.KernelDriverConflict, 15, "Cok sayida dusuk seviyeli ucuncu parti surucu ayni crash doneminde aktif.");
-        if (allDrivers.Select(x => x.Category).Distinct(StringComparer.OrdinalIgnoreCase).Count() >= 2) Add(scores, RootCauseCategory.KernelDriverConflict, 12, "Birden fazla kernel surucu ailesi stack'lerde birlikte goruluyor.");
-
         var correlatedEvents = events.Where(item => item.TimeCreated.HasValue && dumps.Any(dump =>
             dump.CreatedAt.HasValue && Math.Abs((item.TimeCreated.Value - dump.CreatedAt.Value).TotalMinutes) <= 20));
         foreach (var item in correlatedEvents)
@@ -186,18 +203,10 @@ public sealed class DumpCorrelationService
             // Kernel-Power 41 yalnizca beklenmeyen kapanma kanitidir; skor uretmez.
         }
 
-        var hasDirectMemoryHardwareEvidence = dumps.Any(x =>
-            x.BugCheckCode.Equals("0x12B", StringComparison.OrdinalIgnoreCase) ||
-            x.MemoryCorruptionIndicators.Any(y => y.Contains("memory_corruption", StringComparison.OrdinalIgnoreCase))) ||
-            correlatedEvents.Any(y => y.Provider.Contains("WHEA", StringComparison.OrdinalIgnoreCase));
-        foreach (var pair in scores)
-        {
-            pair.Value.Score = Math.Min(pair.Value.Score, 100);
-            if (pair.Key == RootCauseCategory.MemoryInstability && !hasDirectMemoryHardwareEvidence)
-            {
-                pair.Value.Score = Math.Min(pair.Value.Score, 64);
-            }
-        }
+        var competingSites = Drivers(dumps).Count(g => g.Any(x => x.Driver.DirectFault)) > 1;
+        foreach (var score in scores.Values)
+            score.Score = score.DriverWeight >= 80 && !competingSites
+                ? score.DriverWeight : Math.Min(49, Math.Max(score.Score, score.DriverWeight));
         return scores;
     }
 
@@ -205,13 +214,13 @@ public sealed class DumpCorrelationService
     {
         var title = category switch
         {
-            RootCauseCategory.GraphicsDriver => "Ekran karti surucusu",
-            RootCauseCategory.KernelDriverConflict => "Ucuncu parti kernel surucusu cakismasi",
-            RootCauseCategory.MemoryInstability => "RAM / XMP / CPU bellek kararliligi",
+            RootCauseCategory.GraphicsDriver => "Ekran kartı sürücüsü",
+            RootCauseCategory.KernelDriverConflict => "Çekirdek sürücüsü / olası etkileşim",
+            RootCauseCategory.MemoryInstability => "Bellek bozulması / erişim ihlali",
             RootCauseCategory.CpuInstability => "CPU / BIOS / voltaj kararliligi",
             RootCauseCategory.Storage => "Disk / NVMe / depolama yolu",
             RootCauseCategory.Hardware => "Donanim kararliligi",
-            RootCauseCategory.Power => "Guc kararliligi",
+            RootCauseCategory.Power => "Aygıt güç geçişi",
             RootCauseCategory.NetworkDriver => "Ag veya paket filtre surucusu",
             RootCauseCategory.SecurityOrAntiCheatDriver => "Guvenlik / anti-cheat kernel surucusu",
             _ => "Belirlenemeyen kernel bileseni"
@@ -222,7 +231,7 @@ public sealed class DumpCorrelationService
                 ? "Doğrulanmış exception adresi GPU sürücüsü modül aralığında; yazılımsal şüphelidir, kök neden tek başına kanıtlanmaz."
                 : "İlgili modül/video kanıtı var; doğrudan çökme konumu yeterli güvenle doğrulanmadı.",
             RootCauseCategory.KernelDriverConflict => "Dump, belleği daha once hangi surucunun bozdugunu her zaman gostermez; kontrollu surucu izolasyonu gerekir.",
-            RootCauseCategory.MemoryInstability => "Desen RAM/XMP/CPU bellek denetleyicisi kararsizligiyla uyumlu; fiziksel ariza ancak testle dogrulanabilir.",
+            RootCauseCategory.MemoryInstability => "Sürücü hatası ve donanım kararsızlığı ayrılmadı; fiziksel arıza doğrulanmadı.",
             RootCauseCategory.CpuInstability => "CPU, BIOS, voltaj veya overclock kararliligi test edilmelidir.",
             RootCauseCategory.Storage => "Depolama surucusu, firmware, disk veya dosya sistemi yolu birlikte incelenmelidir.",
             RootCauseCategory.Power => "Beklenmeyen kapanma kaydi degil, guc durumu bugcheck parametreleri bu kategoriyi destekliyor.",
@@ -232,12 +241,14 @@ public sealed class DumpCorrelationService
         };
         return new RootCauseCandidate(
             category,
-            title,
+            score.Driver.Length > 0 ? $"{title}: {score.Driver}" : title,
             score.Score,
             Strength(score.Score),
             string.Join(" ", score.Evidence.Distinct(StringComparer.OrdinalIgnoreCase).Take(4)),
-            interpretation,
-            category == RootCauseCategory.GraphicsDriver && !score.Rules.Contains("gpu.address.verified")
+            score.DriverWeight >= 80 ? "Adres bu modülde; önceki bozulma dışlanmadı." : interpretation,
+            score.Score >= 80 && category == RootCauseCategory.GraphicsDriver && score.Rules.Contains("gpu.address.verified")
+                ? $"{score.Driver} için GPU hız ve voltaj ayarlarını varsayılana alın. Üreticinin kararlı sürümünü ek katmanlar olmadan temiz kurun. Sorun sürerse geri yükleme noktası oluşturup Güvenli Mod'da DDU ile temizliği değerlendirin. Önceki kararlı sürümle sıcaklık, güç ve VRAM kararlılığını karşılaştırın."
+                : score.Score >= 80 ? $"lmvm ile {score.Driver} sürümünü doğrulayın; üreticinin kararlı sürümüyle aynı yükü karşılaştırın." : score.DriverWeight > 0
                 ? "Sürücü varlığı tek başına müdahale gerektirmez. Çökme adresini ve sembolleri doğrulayın." : Recommendation(category))
         {
             RuleIds = score.Rules.OrderBy(x => x).ToList()
@@ -258,12 +269,12 @@ public sealed class DumpCorrelationService
         return string.Join(Environment.NewLine, lines);
     }
 
-    private static string BuildCommonPattern(IReadOnlyList<DumpAnalysisItem> dumps)
+    private static string BuildCommonPattern(IReadOnlyList<DumpAnalysisItem> dumps, IReadOnlyList<RecurringPattern> patterns)
     {
         var avCount = dumps.Count(x => x.ExceptionCode.Equals("0xC0000005", StringComparison.OrdinalIgnoreCase));
         var processCount = DistinctMeaningful(dumps.Select(x => x.ProcessName)).Count;
         var invalidCount = dumps.Count(x => x.InvalidPointerIndicators.Count > 0);
-        var lines = new List<string>();
+        var lines = patterns.Where(p => p.Title == "Tekrarlayan imza").Select(p => p.Evidence).ToList();
         if (avCount >= 2) lines.Add($"{avCount}/{dumps.Count} dump ayni 0xC0000005 bellek erisim ihlalini gosteriyor.");
         if (invalidCount > 0) lines.Add($"{invalidCount}/{dumps.Count} dump'ta debugger kanitli gecersiz pointer/adres deseni var.");
         if (processCount >= 2) lines.Add("Cokmeler farkli kullanici islemleri sirasinda olustugu icin tek bir uygulama ortak kok neden olarak zayiftir.");
@@ -274,59 +285,40 @@ public sealed class DumpCorrelationService
 
     private static string BuildDiagnosis(IReadOnlyList<DumpAnalysisItem> dumps, IReadOnlyList<RootCauseCandidate> candidates)
     {
-        if (candidates.Count == 0) return "Mevcut dump verisi belirli bir kok nedeni siralamak icin yetersiz. Eksik sembol veya context guveni dusurur.";
-        var primary = candidates[0];
-        var secondary = candidates.Skip(1).Take(2).Select(x => $"{x.Title} ({x.Strength})").ToList();
-        var directGraphics = primary.Category == RootCauseCategory.GraphicsDriver
-            ? dumps.Where(x => !x.SymbolsIncomplete).SelectMany(x => x.ImportantThirdPartyDrivers).FirstOrDefault(x => x.DirectFault && x.Category == "Graphics") : null;
-        var opening = directGraphics is null
-            ? $"En guclu kok neden adayi {primary.Title} ({primary.Strength})."
-            : $"En guclu yazilimsal supheli {directGraphics.DisplayName} ({directGraphics.DriverName}); en az bir dump'in faulting instruction/module kaniti dogrudan bu surucudadir.";
-        if (secondary.Count > 0) opening += " Ikincil adaylar: " + string.Join(", ", secondary) + ".";
-        return opening + " Bunlar kesin olasilik degil, dump ve olay kanitlarinin goreli guc siralamasidir.";
+        var sites = Drivers(dumps).Where(g => g.Any(x => x.Driver.DirectFault))
+            .Select(g => $"{g.Key} ({g.Count(x => x.Driver.DirectFault)}/{dumps.Count})").ToList();
+        var diagnosis = sites.Count == 1 && candidates.Any(c => c.EvidenceScore >= 80)
+            ? "En güçlü yazılımsal şüpheli çökme adresini içeren sürücü. Önceden oluşmuş bellek bozulması dışlanmadı. "
+            : "Kök neden henüz doğrulanamadı. ";
+        if (sites.Count > 0) diagnosis += "Hata adresleri: " + string.Join(", ", sites) + ". ";
+        if (sites.Count > 1) diagnosis += "Farklı modüller tek sürücü açıklamasını zayıflatıyor. ";
+        if (dumps.Any(d => d.SymbolsIncomplete)) diagnosis += "Eksik semboller güveni azaltıyor. ";
+        if (candidates.Count == 0) return diagnosis + "Sıralama için kanıt yetersiz.";
+        return diagnosis + "İnceleme önceliği: " + string.Join("; ", candidates.Take(3).Select(c => c.Title)) +
+            ". Puanlar olasılık değildir." +
+            (dumps.Any(d => d.ExceptionCode == "0xC0000005") ? " Erişim ihlali tek başına RAM arızasını göstermez." : "");
     }
 
     private static IReadOnlyList<string> BuildTroubleshootingSteps(IReadOnlyList<RootCauseCandidate> candidates, IReadOnlyList<DumpAnalysisItem> dumps)
     {
         var steps = new List<string>();
-        var categories = candidates.Select(x => x.Category).ToHashSet();
-        if (candidates.Any(x => x.Category == RootCauseCategory.GraphicsDriver && x.RuleIds.Contains("gpu.address.verified")))
-        {
-            steps.Add("GPU overclock/undervolt ayarlarini kapatin; DDU ile Guvenli Mod'da mevcut ekran surucusunu temizleyin.");
-            steps.Add("Ureticinin temiz ekran surucusunu kurun; ilk testte overlay ve ek bilesenleri minimumda tutun.");
-            steps.Add("Sorun surerse onceki kararli ekran surucusunu deneyin ve GPU sicaklik/guc/VRAM kararliligini kontrol edin.");
-        }
-        if (categories.Contains(RootCauseCategory.MemoryInstability) || categories.Contains(RootCauseCategory.CpuInstability))
-        {
-            steps.Add("BIOS varsayilanlarini yukleyin; XMP/EXPO, CPU/RAM overclock ve undervolt ayarlarini kapatin.");
-        }
-        if (categories.Contains(RootCauseCategory.KernelDriverConflict) || categories.Contains(RootCauseCategory.SecurityOrAntiCheatDriver))
-        {
-            var names = dumps.SelectMany(x => x.ImportantThirdPartyDrivers)
-                .Where(x => x.Category is "Security/AntiCheat" or "Security" or "NetworkFilter" or "VirtualAudio" or "Virtualization")
-                .Select(x => x.DisplayName).Distinct(StringComparer.OrdinalIgnoreCase).Take(4).ToList();
-            steps.Add(names.Count == 0
-                ? "Dusuk seviyeli ucuncu parti kernel suruculerini temiz baslangicla ve tek tek kaldirarak izole edin."
-                : $"Sorun devam ederse kernel suruculerini tek tek izole edin: {string.Join(", ", names)}.");
-        }
-        if (categories.Contains(RootCauseCategory.Storage)) steps.Add("SMART durumunu, NVMe/SATA firmware'ini, NTFS/disk olaylarini ve chipset/depolama surucusunu kontrol edin.");
-        if (categories.Contains(RootCauseCategory.Power)) steps.Add("BIOS/chipset guc yonetimi suruculerini, uyku-uyanma aygitlarini ve guc kaynagi kararliligini kontrol edin.");
-        if (categories.Contains(RootCauseCategory.MemoryInstability)) steps.Add("MemTest86 ile uzun test yapin; hata veya tekrar surerse RAM modullerini tek tek test edin.");
-        steps.Add("Her degisiklikten sonra sistemi ayni is yukunde yeniden test edin ve yeni dump'lari onceki grupla karsilastirin.");
-        return steps.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (dumps.Any(d => d.SymbolsIncomplete) || candidates.Count == 0)
+            steps.Add("Eşleşen sembollerle !analyze -v çıktısını yenileyin; hata adresini lm modül sınırları ve k yığınıyla karşılaştırın.");
+        foreach (var c in candidates)
+            steps.Add($"{c.Title}: {c.Recommendation}");
+        steps.Add("Her seferinde tek değişiklik yapın. Aynı yük ve sürede tekrar sayısını, yeni dökümlerde hata modülü ve FAILURE_BUCKET_ID değerini karşılaştırın.");
+        return steps;
     }
 
     private static string Recommendation(RootCauseCategory category) => category switch
     {
-        RootCauseCategory.GraphicsDriver => "DDU ile temiz surucu kurulumu, OC/undervolt kapatma ve GPU/VRAM testi.",
-        RootCauseCategory.KernelDriverConflict => "Ucuncu parti kernel suruculerini kontrollu olarak tek tek izole edin.",
-        RootCauseCategory.MemoryInstability => "XMP/EXPO ve OC kapali uzun MemTest86; gerekirse modulleri tek tek test.",
-        RootCauseCategory.CpuInstability => "BIOS varsayilanlari, BIOS guncellemesi ve CPU/voltaj/sicaklik testi.",
-        RootCauseCategory.Storage => "SMART, firmware, Event Viewer ve depolama surucusu kontrolu.",
-        RootCauseCategory.Power => "BIOS, chipset, uyku-uyanma aygitlari ve guc kaynagi kontrolu.",
-        RootCauseCategory.SecurityOrAntiCheatDriver => "Anti-cheat/guvenlik surucusunu gecici kaldirarak tekrar test edin.",
-        RootCauseCategory.NetworkDriver => "Ag/filter surucusunu guncelleyin veya gecici kaldirarak test edin.",
-        _ => "Ilgili donanim ve surucuyu izole ederek dogrulayin."
+        RootCauseCategory.GraphicsDriver => "Video zaman aşımı ve Display kayıtlarını karşılaştırın; GPU sıcaklığını kontrol edin.",
+        RootCauseCategory.MemoryInstability => "Bellek testiyle bağımsız hata arayın; temiz sonuç sürücü kaynaklı bozulmayı dışlamaz.",
+        RootCauseCategory.CpuInstability => "Watchdog bağlamını, işlemci sıcaklığını ve WHEA kayıtlarını karşılaştırın.",
+        RootCauseCategory.Hardware => "WHEA kayıtlarında hata kaynağını ayırın; 0x124 için !errrec ile ikinci parametredeki kaydı inceleyin.",
+        RootCauseCategory.Storage => "Disk sağlık verileri ile 129/153 olaylarını aynı aygıt için karşılaştırın.",
+        RootCauseCategory.Power => "Bekleyen güç isteğini ve aygıtı belirleyin; 0x9F Arg1=3 ise !irp ile Arg4 değerini inceleyin.",
+        _ => "Yığın sırasını ve modül sürümlerini karşılaştırın; birlikte görünmek çatışma kanıtı değildir."
     };
 
     private static string Strength(int score) => score switch
@@ -366,6 +358,8 @@ public sealed class DumpCorrelationService
 
     private sealed class CategoryScore
     {
+        public int DriverWeight { get; set; }
+        public string Driver { get; set; } = "";
         public int Score { get; set; }
         public List<string> Evidence { get; } = [];
         public HashSet<string> Rules { get; } = new(StringComparer.Ordinal);

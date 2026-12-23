@@ -21,7 +21,9 @@ public sealed class SystemHealthAnalysisService
             BuildHealthScript(),
             cancellationToken,
             false,
-            "Sistem saglik denetimleri calistiriliyor");
+            "Sistem saglik denetimleri calistiriliyor", TimeSpan.FromSeconds(90));
+        var deepTask = _runner.RunPowerShellAsync(DeepHealthScript, cancellationToken, false,
+            "CBS, kurulum, hizmet ve dosya sistemi denetimleri", TimeSpan.FromSeconds(40));
         var dismTask = _runner.RunExecutableAsync(
             "dism.exe",
             "/Online /Cleanup-Image /CheckHealth /English",
@@ -29,7 +31,7 @@ public sealed class SystemHealthAnalysisService
             cancellationToken,
             TimeSpan.FromMinutes(2));
 
-        await Task.WhenAll(healthTask, dismTask);
+        await Task.WhenAll(healthTask, dismTask, deepTask);
         var checks = ParseChecks((await healthTask).Output).ToList();
         var coverage = new List<ScanCoverageItem>();
         var healthResult = await healthTask;
@@ -41,15 +43,134 @@ public sealed class SystemHealthAnalysisService
 
         var dism = await dismTask;
         var dismCheck = BuildDismCheck(dism);
-        checks.Add(dismCheck);
+        checks.Add(dismCheck.Status == "Yorumlanamadi"
+            ? dismCheck with { Status = "Okunamadi", Detail = "DISM.log dosyasını inceleyin. " + dismCheck.Detail }
+            : dismCheck);
         coverage.Add(new ScanCoverageItem(
             "Windows bilesen deposu",
             !dism.Success ? "Erisilemedi" : dismCheck.Status == "Yorumlanamadi" ? "Kismi" : "Tamamlandi",
             dism.Success ? 1 : 0,
             dism.Success ? "DISM /CheckHealth salt okunur denetimi tamamlandi." : "DISM denetimi tamamlanamadi; yonetici izni gerekebilir."));
 
+        var deep = await deepTask;
+        var rows = deep.Output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .SelectMany(ParseChecks).ToList();
+        foreach (var category in new[] { "Windows hizmetleri", "Dosya sistemi", "CBS", "Kurulum", "Depolama olayları", "Windows Update" })
+        {
+            var items = rows.Where(x => x.Category == category).ToList();
+            int read = items.Count(x => x.Availability == DataAvailability.Read);
+            var state = read == 0 ? "Erisilemedi" : read < items.Count || !deep.Success ? "Kismi" : "Tamamlandi";
+            if (items.Count == 0)
+                items.Add(new HealthCheckItem(DateTime.Now, category, category, "Okunamadi", "Sonuç alınamadı",
+                    $"Süre sınırı veya erişim hatası olabilir (kod {deep.ExitCode}). Yönetici izniyle yeniden deneyin."));
+            checks.AddRange(items);
+            coverage.Add(new ScanCoverageItem(category, state, read,
+                $"{read}/{items.Count} denetim okundu. " + (state == "Tamamlandi" ? "Ayrıntılar sağlık satırlarında." : "Eksik veriler sağlıklı kabul edilmedi.")));
+        }
         return new SystemHealthScanResult(checks, coverage);
     }
+
+    // Emit one JSON object per line so completed checks survive a later timeout.
+    private const string DeepHealthScript = """
+        $ErrorActionPreference = 'Stop'
+        function Row($group,$key,$state,$value,$detail) {
+          [pscustomobject]@{ ObservedAt=(Get-Date).ToString('o'); Category=$group; Component=$key
+            Status=$state; Value=$value; Detail=$detail } | ConvertTo-Json -Compress
+        }
+        function Failed($group,$key,$err) {
+          Row $group $key 'Okunamadi' 'Erişilemedi' "Yönetici iznini ve veri kaynağını kontrol edin. $($err.Exception.Message)"
+        }
+
+        $group = 'Windows hizmetleri'
+        $core = 'RpcSs','DcomLaunch','EventLog','Winmgmt','Power','Schedule','PlugPlay','CryptSvc'
+        $names = $core + @('TrustedInstaller','wuauserv','BITS','msiserver','VSS','UsoSvc')
+        try {
+          $filter = ($names | ForEach-Object { "Name='$_'" }) -join ' OR '
+          $services = @(Get-CimInstance Win32_Service -Filter $filter -OperationTimeoutSec 6)
+          foreach ($name in $names) {
+            $svc = $services | Where-Object Name -eq $name
+            if (!$svc) {
+              Row $group $name 'Okunamadi' 'Hizmet bulunamadı' 'Windows sürümünü ve hizmet kaydını services.msc üzerinden doğrulayın.'
+              continue
+            }
+            $state = 'Normal'
+            $tip = 'İstek üzerine çalışan hizmetler boşta durabilir.'
+            if ($svc.StartMode -eq 'Disabled' -or ($name -in $core -and $svc.State -eq 'Stopped')) {
+              $state = if ($name -in @('RpcSs','DcomLaunch','EventLog') -and $svc.State -eq 'Stopped') { 'Kritik' } else { 'Uyari' }
+              $tip = 'Hizmet bağımlılıklarını, kurum ilkesini ve Sistem günlüğündeki Service Control Manager olaylarını karşılaştırın.'
+            } elseif ($svc.State -ne 'Running' -and $svc.State -ne 'Stopped') {
+              $state = 'Bilgi'
+              $tip = 'Geçiş durumu sürerse hizmet günlüğünü inceleyin.'
+            }
+            Row $group $name $state "$($svc.State) / $($svc.StartMode)" "$($svc.DisplayName); çıkış kodu: $($svc.ExitCode). $tip"
+          }
+        } catch { Failed $group 'Win32_Service' $_ }
+
+        $group = 'Dosya sistemi'
+        try {
+          $volumes = @(Get-CimInstance Win32_Volume -Filter 'DriveType=3 AND DriveLetter IS NOT NULL' -OperationTimeoutSec 6)
+          if ($env:SystemDrive -notin $volumes.DriveLetter) {
+            Row $group 'Sistem birimi' 'Okunamadi' $env:SystemDrive 'Disk Yönetimi üzerinden Windows birimini doğrulayın.'
+          }
+          foreach ($v in $volumes) {
+            $drive = $v.DriveLetter
+            if (!$v.Capacity -or $null -eq $v.FreeSpace) {
+              Row $group "Boş alan $drive" 'Okunamadi' 'Kapasite bilinmiyor' 'Birimin bağlı ve kilidinin açık olduğunu doğrulayın.'
+            } else {
+              $gb = $v.FreeSpace / 1GB
+              $pct = 100 * $gb / ($v.Capacity / 1GB)
+              $state = if ($gb -lt 1 -and $pct -lt 5) { 'Kritik' } elseif (($drive -eq $env:SystemDrive -and $gb -lt 10) -or ($gb -lt 5 -and $pct -lt 10)) { 'Uyari' } else { 'Normal' }
+              Row $group "Boş alan $drive" $state ('{0:N2} GB (%{1:N1})' -f $gb,$pct) "$($v.FileSystem); güncelleme ve döküm için alan azsa Ayarlar > Depolama bölümünü inceleyin."
+            }
+            if ($v.FileSystem -eq 'NTFS') {
+              $key = "NTFS DirtyBit $drive"
+              if ($null -eq $v.DirtyBitSet) {
+                Row $group $key 'Okunamadi' 'Durum bilinmiyor' "fsutil dirty query $drive ile doğrulayın."
+              } elseif ($v.DirtyBitSet) {
+                Row $group $key 'Uyari' 'Denetim gerekli' "Ani kapanma da bu işareti bırakabilir. Önce yedek alın; chkdsk $drive /scan ile doğrulayın."
+              } else {
+                Row $group $key 'Normal' 'İşaret yok' 'Bu sonuç tam dosya sistemi testi değildir.'
+              }
+            }
+          }
+        } catch { Failed $group 'Win32_Volume' $_ }
+
+        function LogTail($group,$key,$path,$pattern,$tip) {
+          try {
+            $file = Get-Item -LiteralPath $path
+            $hit = Get-Content -LiteralPath $path -Tail 1500 | Where-Object { $_ -match $pattern } | Select-Object -Last 1
+            $stamp = $file.LastWriteTime.ToString('yyyy-MM-dd HH:mm')
+            $state = if ($hit -and $file.LastWriteTime -ge (Get-Date).AddDays(-14)) { 'Uyari' } else { 'Bilgi' }
+            $value = if ($hit) { 'Geçmiş hata kaydı' } else { 'Son 1500 satırda eşleşme yok' }
+            $sample = ([string]$hit -replace '\s+',' ').Trim()
+            Row $group $key $state $value "$path (son yazma: $stamp). $tip Aktif arıza kanıtı değildir. $($sample.Substring(0,[Math]::Min(400,$sample.Length)))"
+          } catch [System.Management.Automation.ItemNotFoundException] {
+            Row $group $key 'Bilgi' 'Günlük yok' "$path bulunamadı. $tip"
+          } catch { Failed $group $key $_ }
+        }
+        LogTail 'CBS' 'CBS.log' "$env:windir\Logs\CBS\CBS.log" '\[SR\] Cannot repair|CSI Payload Corrupt|CBS_E_STORE_CORRUPTION|0x80073712|0x800f081f' 'Kod ve saati son DISM/SFC sonucu ile karşılaştırın.'
+        LogTail 'Kurulum' 'Panther setuperr.log' "$env:windir\Panther\setuperr.log" '\bError\b|0x[8c][0-9a-f]{7}' 'Aynı saatteki setupact.log satırlarından aşamayı doğrulayın.'
+
+        function Events($group,$key,$filter,$tip) {
+          $filter.StartTime = (Get-Date).AddDays(-14)
+          try {
+            $events = @(Get-WinEvent -FilterHashtable $filter -MaxEvents 30)
+            $last = $events[0]
+            $msg = ([string]$last.Message -replace '\s+',' ').Trim()
+            $info = "$($last.TimeCreated) $($last.ProviderName) ID $($last.Id)"
+            Row $group $key 'Uyari' "$($events.Count) kayıt (sınır 30)" "Son: $info. $tip $($msg.Substring(0,[Math]::Min(360,$msg.Length)))"
+          } catch {
+            if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') {
+              Row $group $key 'Bilgi' 'Son 14 günde eşleşme yok' "$($filter.LogName): mevcut kayıtlarla sınırlıdır."
+            } else { Failed $group $key $_ }
+          }
+        }
+        Events 'Kurulum' 'Setup' @{LogName='Setup';Level=1,2} 'Paket adını CBS.log ile karşılaştırın.'
+        Events 'Kurulum' 'MsiInstaller' @{LogName='Application';ProviderName='MsiInstaller';Id=11708} 'Ürünün sonraki kurulum sonucunu kontrol edin.'
+        Events 'Windows Update' 'WindowsUpdateClient' @{LogName='System';ProviderName='Microsoft-Windows-WindowsUpdateClient';Id=20} 'KB ve hata kodunu güncelleştirme geçmişiyle karşılaştırın; sonra başarılı olmuş olabilir.'
+        Events 'Depolama olayları' 'Disk IO' @{LogName='System';ProviderName='disk';Id=7,11,51,153,157} 'Yedek alın; disk numarasını ve bağlantıyı doğrulayın. Tek olay BSOD nedenini kanıtlamaz.'
+        Events 'Depolama olayları' 'NTFS' @{LogName='System';ProviderName='*Ntfs';Id=55,98,140;Level=1,2,3} 'Etkilenen birimi yedekleyip dosya sistemi taramasıyla doğrulayın.'
+        """;
 
     private static string BuildHealthScript()
     {

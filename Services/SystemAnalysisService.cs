@@ -42,7 +42,7 @@ public sealed class SystemAnalysisService
         return _inventory.GetTemperaturesAsync(cancellationToken);
     }
 
-    public async Task<GeneralScanResult> RunGeneralScanAsync(CancellationToken cancellationToken, bool quick = false)
+    public async Task<GeneralScanResult> RunGeneralScanAsync(CancellationToken cancellationToken, bool quick = false, bool verifyFiles = false)
     {
         await _log("Genel tarama: olay kayitlari, guvenilirlik gecmisi, kaynak kullanimi, aygitlar ve suruculer birlikte inceleniyor.");
 
@@ -73,6 +73,12 @@ public sealed class SystemAnalysisService
         var drivers = await driversTask;
         var resourceResult = await resourcesTask;
         var healthResult = await healthTask;
+        if (!quick)
+        {
+            var additional = await new ExtendedWindowsChecks(_runner, _log).ScanAsync(verifyFiles, cancellationToken);
+            healthResult = new SystemHealthScanResult([.. healthResult.Checks, .. additional.Checks],
+                [.. healthResult.Coverage, .. additional.Coverage]);
+        }
         var blueScreenResult = quick ? new BlueScreenScanResult("Hızlı taramada dump analizi yapılmadı.", [], []) : await AnalyzeBlueScreensAsync(events, cancellationToken);
         var blueScreens = blueScreenResult.Signals;
         var dumpAnalyses = blueScreenResult.DumpAnalyses;
@@ -101,7 +107,7 @@ public sealed class SystemAnalysisService
                 complete ? Severity.Success : Severity.Info,
                 complete ? "Belirgin kritik bulgu bulunmadı." : "Okunan veride kritik bulgu yok; tarama kapsamı eksik.",
                 "Okunan kayitlarda acil bir mavi ekran, donanim veya disk sorunu sinyali gorunmuyor.",
-                "Event Viewer, Reliability Monitor, kaynak kullanimi, dump dosyalari, diskler, aygitlar ve suruculer tarandi.",
+                "İncelenen ve atlanan kaynakları Tarama Kapsamı bölümünde görebilirsiniz.",
                 "Sorun devam ediyorsa hatanin oldugu saat araliginda tekrar tarama yapin veya teknik detaylari raporlayin.")
             {
                 ConfidenceScore = GetCoverageScore(coverage),
@@ -126,6 +132,7 @@ public sealed class SystemAnalysisService
 
         var diagnosticLogs = BuildDiagnosticLogs(events, reliability, problemDevices, resourceResult, healthResult.Checks);
         var summary = BuildUserSummary(events, reliability, blueScreens, dumpAnalyses, problemDevices, resourceResult, healthResult.Checks, coverage, orderedFindings);
+        if (dumpAnalyses.Count > 0) summary = $"Mavi ekran incelemesi\n{blueScreenResult.CrossDumpAnalysis.Diagnosis}\n\n" + summary;
         var systemInfo = SystemInventoryService.BuildTextSummary(systemDetails);
         return new GeneralScanResult(
             summary,
@@ -307,7 +314,7 @@ public sealed class SystemAnalysisService
                 !result.Success ? "Reliability verisi okunamadi veya hizmet kullanilamiyor." : records.Count >= 500 ? "500 kayit sinirina ulasildi; daha eski kayitlar rapora alinmamis olabilir." : "Win32_ReliabilityRecords okundu."));
     }
 
-    private List<Finding> BuildFindings(
+    internal static List<Finding> BuildFindings(
         IReadOnlyList<EventRecordItem> events,
         IReadOnlyList<ReliabilityRecordItem> reliability,
         IReadOnlyList<BlueScreenRecord> blueScreens,
@@ -315,7 +322,7 @@ public sealed class SystemAnalysisService
         IReadOnlyList<string> problemDevices,
         IReadOnlyList<HealthCheckItem> healthChecks)
     {
-        var findings = new List<Finding>();
+        var findings = EventDiagnosisService.Analyze(events).ToList();
         var bugChecks = events.Where(IsBugCheck).ToList();
         var kernelPower = events.Where(IsKernelPower).ToList();
         var whea = events.Where(IsWhea).ToList();
@@ -334,51 +341,62 @@ public sealed class SystemAnalysisService
         var applicationGroups = GetApplicationCrashGroups(events, reliability);
         var displayGroups = GetDisplayDriverGroups(display);
         var reliabilityUpdates = reliability.Where(IsReliabilityUpdateProblem).ToList();
-        var dumpEvidenceCount = Math.Max(blueScreens.Count(IsDumpEvidence), dumpAnalyses.Count);
-        var crashAnchors = bugChecks.Concat(kernelPower).ToList();
+        var dumpEvidenceCount = dumpAnalyses.Count(d => !string.IsNullOrWhiteSpace(d.BugCheckCode));
+        var crashAnchors = bugChecks;
         var crashCorrelations = CountNearbyEvents(whea.Concat(disk).Concat(display), crashAnchors, TimeSpan.FromMinutes(20));
 
         if (bugChecks.Count > 0 || dumpEvidenceCount > 0)
         {
+            var stopSummary = string.Join(", ", bugChecks.Select(x => WindowsEvidence.StopCode(x.Message))
+                .Concat(dumpAnalyses.Select(x => x.BugCheckCode)).Where(x => !string.IsNullOrWhiteSpace(x))
+                .Distinct(StringComparer.OrdinalIgnoreCase).Select(x => $"{x} {BugCheckKnowledgeBase.Get(x).Name}".Trim()));
             findings.Add(CreateFinding(
                 Severity.Critical,
-                "Mavi ekran veya dump kaniti bulundu.",
-                "Sistem bir BugCheck ile kapanmis olabilir. Bu surucu, RAM, disk/NVMe veya donanim kararsizligi kaynakli olabilir.",
+                "Windows durdurma hatası kaydetti.",
+                stopSummary.Length == 0 ? "Mavi ekran kaydı bulundu. Durdurma kodu okunamadı." : $"Durdurma kodları: {stopSummary}. Kod tek başına sorumlu sürücüyü belirlemez.",
                 $"{bugChecks.Count} BugCheck kaydi, {dumpEvidenceCount} dump dosyasi ve cokme zamaninin +/-20 dakikasinda {crashCorrelations} donanim/surucu sinyali bulundu. {LatestEvidence(bugChecks)}",
                 "Mavi Ekran sekmesindeki stop code, stack ve supheli surucuyu; ayni zamandaki WHEA, disk ve GPU olaylariyla birlikte kontrol edin.",
                 68 + Math.Min(16, bugChecks.Count * 4) + Math.Min(10, dumpEvidenceCount * 5) + Math.Min(6, crashCorrelations * 2),
                 BuildCorrelationText(bugChecks.Count > 0, dumpEvidenceCount > 0, crashCorrelations > 0),
                 component: "Windows BugCheck",
                 role: "Cokme Kaniti",
-                latestOccurrence: LatestDate(bugChecks.Select(x => x.TimeCreated).Concat(blueScreens.Select(x => x.TimeCreated))),
+                latestOccurrence: LatestDate(bugChecks.Select(x => x.TimeCreated).Concat(dumpAnalyses.Select(x => x.CreatedAt))),
                 occurrenceCount: bugChecks.Count + dumpEvidenceCount,
                 independentSourceCount: (bugChecks.Count > 0 ? 1 : 0) + (dumpEvidenceCount > 0 ? 1 : 0) + (crashCorrelations > 0 ? 1 : 0),
                 crashRelation: crashCorrelations > 0 ? $"Cokme saatine yakin {crashCorrelations} ek sinyal var" : "Cokmenin kendisini kanitlar; kok nedeni tek basina gostermez",
-                searchKey: "BugCheck"));
+                searchKey: "BugCheck", actionId: "bsod"));
         }
 
-        foreach (var dump in dumpAnalyses
-                     .OrderBy(x => x.Confidence == "Yuksek" ? 0 : x.Confidence == "Orta-Yuksek" ? 1 : x.Confidence == "Orta" ? 2 : 3)
-                     .ThenByDescending(x => x.CreatedAt)
-                     .Take(3))
+        foreach (var dump in dumpAnalyses)
         {
-            var severity = dump.Confidence is "Yuksek" or "Orta-Yuksek" ? Severity.Critical : Severity.Warning;
+            var direct = dump.FaultEvidenceSource == FaultEvidenceSource.ExceptionAddressModuleRange &&
+                dump.ImportantThirdPartyDrivers.Any(x => x.DirectFault);
+            var code = string.IsNullOrWhiteSpace(dump.BugCheckCode) ? "Stop kodu okunamadı" : dump.BugCheckCode;
             findings.Add(CreateFinding(
-                severity,
-                $"Dump analizi {dump.SuspectedComponent} bilesenini isaret ediyor.",
+                direct && !dump.SymbolsIncomplete ? Severity.Critical : Severity.Warning,
+                direct ? $"{dump.FileName} • Çökme adresi {dump.FaultingModule} içinde" : $"{dump.FileName} • {code} • Kök neden doğrulanamadı",
                 dump.RootCauseSummary,
-                $"{dump.FileName}: {dump.BugCheckCode} {dump.BugCheckName}; Guven: {dump.Confidence}.{Environment.NewLine}{dump.Evidence}",
+                $"{dump.AnalysisStatus} • {code} {dump.BugCheckName}\n{dump.Evidence}",
                 dump.Recommendation,
-                DumpConfidenceScore(dump.Confidence),
-                string.IsNullOrWhiteSpace(dump.CorrelatedEvents) ? "Dump stack ve sembol kaniti" : "Dump stack, sembol ve zaman eslesmeli olay kaniti",
-                component: dump.SuspectedComponent,
-                role: "Kok Neden Adayi",
+                direct ? dump.SymbolsIncomplete ? 45 : 85 : 32,
+                direct ? "Adres ile modül aralığı eşleşti" : "Doğrudan üçüncü taraf sürücü kanıtı yok",
+                component: direct ? dump.SuspectedComponent : dump.FileName,
+                role: direct ? "Kok Neden Adayi" : "Cokme Kaniti",
                 latestOccurrence: dump.CreatedAt,
-                occurrenceCount: 1,
-                independentSourceCount: string.IsNullOrWhiteSpace(dump.CorrelatedEvents) ? 1 : 2,
-                crashRelation: "Dump dosyasinin stack/stop code analiziyle dogrudan iliskili",
-                directEvidence: true,
-                searchKey: dump.SuspectedComponent));
+                crashRelation: "Tek dump kaynağı. Çökme konumu, önceki bellek bozulmasını açıklamayabilir.",
+                directEvidence: direct, searchKey: dump.FileName, actionId: "bsod"));
+        }
+
+        foreach (var group in bugChecks.Select(e => (Event: e, Stop: WindowsEvidence.StopCode(e.Message)))
+                     .Where(x => x.Stop.Length > 0).GroupBy(x => x.Stop))
+        {
+            var info = BugCheckKnowledgeBase.Get(group.Key);
+            findings.Add(CreateFinding(Severity.Warning, $"{group.Key} {info.Name} • BugCheck 1001",
+                info.Explanation.Length == 0 ? "Sistem durdurma kodunu kaydetti. Sorumlu modül bilinmiyor." : info.Explanation,
+                LatestEvidence(group.Select(x => x.Event).ToList()),
+                "Bu olay tek başına sürücüyü doğrulamaz. " + (info.Recommendation.Length == 0 ? "Döküm ayarlarını ve disk alanını inceleyin." : info.Recommendation),
+                60, "Windows sistem olay kaydı", component: group.Key, role: "Cokme Kaniti",
+                latestOccurrence: group.Max(x => x.Event.TimeCreated), occurrenceCount: group.Count(), actionId: "bsod"));
         }
 
         if (dumpWriteFailures.Count > 0)
@@ -396,7 +414,7 @@ public sealed class SystemAnalysisService
                 latestOccurrence: LatestDate(dumpWriteFailures.Select(x => x.TimeCreated)),
                 occurrenceCount: dumpWriteFailures.Count,
                 crashRelation: "Mavi ekranin nedeni olmayabilir; kok neden kanitinin yazilmasini engeller",
-                searchKey: "volmgr"));
+                searchKey: "volmgr", actionId: "crash-settings"));
         }
 
         if (severeWhea.Count > 0)
@@ -459,7 +477,7 @@ public sealed class SystemAnalysisService
                 searchKey: disk.GroupBy(x => x.Provider).OrderByDescending(x => x.Count()).First().Key));
         }
 
-        foreach (var group in displayGroups.Take(2))
+        foreach (var group in displayGroups)
         {
             var groupEvents = display.Where(x => ResolveDisplayComponent(x).Equals(group.Name, StringComparison.OrdinalIgnoreCase)).ToList();
             var nearCrash = CountNearbyEvents(groupEvents, crashAnchors, TimeSpan.FromMinutes(20));
@@ -477,7 +495,7 @@ public sealed class SystemAnalysisService
                 occurrenceCount: group.Count,
                 independentSourceCount: nearCrash > 0 ? 2 : 1,
                 crashRelation: nearCrash > 0 ? $"{nearCrash} GPU/surucu olayi cokme saatine yakin" : "Cokme saatine yakin eslesme yok",
-                searchKey: group.Name));
+                searchKey: group.Name, actionId: "devices"));
         }
 
         if (processorPower.Count > 0)
@@ -536,10 +554,10 @@ public sealed class SystemAnalysisService
                 occurrenceCount: update.Count + reliabilityUpdates.Count,
                 independentSourceCount: (update.Count > 0 ? 1 : 0) + (reliabilityUpdates.Count > 0 ? 1 : 0),
                 crashRelation: "Mavi ekranla dogrudan zaman eslesmesi kurulmadikca ayri bir sorun olarak degerlendirilir",
-                searchKey: "WindowsUpdate"));
+                searchKey: "WindowsUpdate", actionId: "dism-scan"));
         }
 
-        foreach (var group in applicationGroups.Take(3))
+        foreach (var group in applicationGroups)
         {
             var eventMatch = events.Any(x => IsApplicationCrash(x) && ResolveApplicationName(x).Equals(group.Name, StringComparison.OrdinalIgnoreCase));
             var reliabilityMatch = reliability.Any(x => IsReliabilityCrash(x) && (string.IsNullOrWhiteSpace(x.ProductName) ? x.SourceName : x.ProductName).Equals(group.Name, StringComparison.OrdinalIgnoreCase));
@@ -547,7 +565,7 @@ public sealed class SystemAnalysisService
                 group.Count >= 3 ? Severity.Warning : Severity.Info,
                 $"{group.Name} uygulamasinda cokme/hata tespit edildi.",
                 "Bu durum her zaman Windows bozulmasi anlamina gelmez; belirli bir uygulama, .NET runtime, tarayici eklentisi veya surucu bagimli yazilim cokuyor olabilir.",
-                $"Son 30 gunde {group.Count} kayit bulundu. Son kayit: {group.Latest:dd.MM.yyyy HH:mm}.",
+                $"İncelenen dönemde {group.Count} kayit bulundu. Son kayit: {group.Latest:dd.MM.yyyy HH:mm}.",
                 $"{group.Name} uygulamasini ve bagli eklenti/suruculerini guncelleyin; devam ederse yeniden kurulum veya temiz baslangic testi yapin.",
                 28 + Math.Min(42, group.Count * 9) + (eventMatch && reliabilityMatch ? 15 : 0),
                 eventMatch && reliabilityMatch ? "Event Viewer ve Guvenilirlik Gecmisi birlikte dogruluyor" : "Tek cokme kaynagi",
@@ -563,8 +581,7 @@ public sealed class SystemAnalysisService
         foreach (var group in services
                      .GroupBy(x => ResolveServiceName(x.Message), StringComparer.OrdinalIgnoreCase)
                      .OrderByDescending(x => x.Count())
-                     .ThenByDescending(x => x.Max(y => y.TimeCreated))
-                     .Take(4))
+                     .ThenByDescending(x => x.Max(y => y.TimeCreated)))
         {
             findings.Add(CreateFinding(
                 group.Count() >= 3 ? Severity.Warning : Severity.Info,
@@ -579,16 +596,16 @@ public sealed class SystemAnalysisService
                 latestOccurrence: group.Max(x => x.TimeCreated),
                 occurrenceCount: group.Count(),
                 crashRelation: "Mavi ekranla dogrudan zaman eslesmesi kurulmadikca sonuc veya ikincil hata olabilir",
-                searchKey: group.Key));
+                searchKey: group.Key, actionId: "services"));
         }
 
-        foreach (var device in problemDevices.Take(5))
+        foreach (var device in problemDevices)
         {
-            var deviceName = device.Split('(')[0].Trim();
+            var deviceName = device.Split(" - Aygit hata kodu:")[0];
             findings.Add(CreateFinding(
                 Severity.Warning,
                 $"{deviceName} aygitinda surucu/donanim sorunu var.",
-                "Bir donanim veya surucu Windows tarafindan problemli isaretlenmis.",
+                WindowsEvidence.DeviceIssue(device),
                 device,
                 "Aygit Yoneticisi kisayolunu acip hata kodunu, donanim kimligini ve surucu saglayicisini kontrol edin.",
                 78,
@@ -599,16 +616,15 @@ public sealed class SystemAnalysisService
                 occurrenceCount: 1,
                 crashRelation: "Sorunlu aygit mavi ekranla iliskili olabilir; zaman eslesmesi ayrica aranmalidir",
                 directEvidence: true,
-                searchKey: deviceName));
+                searchKey: deviceName, actionId: "devices"));
         }
 
-        if (driverInfrastructure.Count > 0 && problemDevices.Count == 0)
+        if (driverInfrastructure.Count > 0)
         {
             foreach (var group in driverInfrastructure
                          .GroupBy(ResolveDriverFile, StringComparer.OrdinalIgnoreCase)
                          .OrderByDescending(x => x.Count())
-                         .ThenByDescending(x => x.Max(y => y.TimeCreated))
-                         .Take(4))
+                         .ThenByDescending(x => x.Max(y => y.TimeCreated)))
             {
                 findings.Add(CreateFinding(
                     group.Count() >= 3 ? Severity.Warning : Severity.Info,
@@ -623,14 +639,13 @@ public sealed class SystemAnalysisService
                     latestOccurrence: group.Max(x => x.TimeCreated),
                     occurrenceCount: group.Count(),
                     crashRelation: "Mavi ekranla dogrudan zaman eslesmesi yok",
-                    searchKey: group.Key));
+                    searchKey: group.Key, actionId: "devices"));
             }
         }
 
         foreach (var group in codeIntegrity
                      .GroupBy(ResolveDriverFile, StringComparer.OrdinalIgnoreCase)
-                     .OrderByDescending(x => x.Count())
-                     .Take(3))
+                     .OrderByDescending(x => x.Count()))
         {
             var groupEvents = group.ToList();
             var nearCrash = CountNearbyEvents(groupEvents, crashAnchors, TimeSpan.FromMinutes(20));
@@ -668,7 +683,7 @@ public sealed class SystemAnalysisService
                 occurrenceCount: defenderDetections.Count,
                 crashRelation: "Mavi ekranla dogrudan iliski kurulmadikca ayri bir guvenlik bulgusudur",
                 directEvidence: true,
-                searchKey: "Windows Defender"));
+                searchKey: "Windows Defender", actionId: "protection"));
         }
 
         foreach (var check in healthChecks.Where(x => x.Status is "Kritik" or "Uyari"))
@@ -688,7 +703,7 @@ public sealed class SystemAnalysisService
                 occurrenceCount: 1,
                 crashRelation: GetHealthCrashRelation(check),
                 directEvidence: IsDirectHealthEvidence(check),
-                searchKey: check.Component));
+                searchKey: check.Component, actionId: WindowsEvidence.HealthAction(check)));
         }
 
         return findings;
@@ -715,28 +730,29 @@ public sealed class SystemAnalysisService
             .ThenBy(x => x.Severity)
             .ThenByDescending(x => x.LatestOccurrence)
             .ToList();
-        var primary = candidates.FirstOrDefault(x => x.IsRootCauseCandidate) ??
+        var primary = candidates.FirstOrDefault(x => x.Severity == Severity.Critical) ??
+                      candidates.FirstOrDefault(x => x.IsRootCauseCandidate && x.Severity == Severity.Warning) ??
                       candidates.FirstOrDefault(x => x.Role != "Sonuc Olayi") ??
                       candidates.FirstOrDefault();
         var builder = new StringBuilder();
-        builder.AppendLine($"Tarama kapsami: %{coverageScore} ({completed}/{coverage.Count} kaynak tam, {limited} kaynak kismi veya erisilemedi). Event Viewer: {events.Count}, Guvenilirlik: {reliability.Count}, saglik denetimi: {healthChecks.Count}, dump analizi: {dumpAnalyses.Count}.");
+        builder.AppendLine($"Tarama kapsamı: %{coverageScore} ({completed}/{coverage.Count} kaynak tam, {limited} kaynak kısmi, atlandı veya erişilemedi). Event Viewer: {events.Count}, Güvenilirlik: {reliability.Count}, sağlık denetimi: {healthChecks.Count}, dump analizi: {dumpAnalyses.Count}.");
 
-        if (primary is null)
+        if (primary is null || primary.Role == "Tarama Sonucu")
         {
-            builder.Append(coverageScore >= 80
+            builder.Append(limited == 0
                 ? "Okunabilen kaynaklarda belirgin kritik hata sinyali bulunmadi. Bu sonuc sorunun kesinlikle olmadigi anlamina gelmez; ariza tekrar ettikten hemen sonra yeniden tarama daha guclu kanit verir."
                 : "Kritik sinyal bulunmadi ancak tarama kapsami sinirli. Erisilemeyen kaynaklar okunmadan sistemin temiz oldugu soylenemez; uygulamayi yonetici olarak calistirip tekrar tarayin.");
             return builder.ToString().Trim();
         }
 
         builder.AppendLine();
-        builder.AppendLine(primary.IsRootCauseCandidate ? "EN GUCLU KOK NEDEN ADAYI" : "EN GUCLU BULGU");
-        builder.AppendLine($"Bilesen: {primary.Component}");
+        builder.AppendLine("ÖNCELİKLİ BULGU");
+        builder.AppendLine($"Bileşen: {primary.Component}");
         builder.AppendLine($"Kanıt puanı: {primary.ConfidenceScore}/100 ({primary.Confidence}) | Bağımsız kaynak: {primary.IndependentSourceCount} | Rol: {primary.Role}");
         builder.AppendLine($"Neden: {primary.Cause}");
-        builder.AppendLine($"Mavi ekran iliskisi: {primary.CrashRelation}");
-        builder.AppendLine($"Kanit gucu: {primary.OccurrenceCount} tekrar, {primary.IndependentSourceCount} bagimsiz kaynak, {primary.RecencyText.ToLowerInvariant()}.");
-        builder.AppendLine($"Ilk yapilacak islem: {FirstSentence(primary.Recommendation)}");
+        builder.AppendLine($"Mavi ekran ilişkisi: {primary.CrashRelation}");
+        builder.AppendLine($"Kayıt sayısı: {primary.OccurrenceCount} • {primary.RecencyText}");
+        builder.AppendLine($"İlk adım: {FirstSentence(primary.Recommendation)}");
 
         var otherCandidates = candidates
             .Where(x => !ReferenceEquals(x, primary) && x.Role != "Sonuc Olayi")
@@ -745,7 +761,7 @@ public sealed class SystemAnalysisService
         if (otherCandidates.Count > 0)
         {
             builder.AppendLine();
-            builder.AppendLine("DIGER ONEMLI BULGULAR");
+            builder.AppendLine("DİĞER ÖNEMLİ BULGULAR");
             for (var index = 0; index < otherCandidates.Count; index++)
             {
                 var item = otherCandidates[index];
@@ -760,7 +776,7 @@ public sealed class SystemAnalysisService
             builder.AppendLine($"Not: {consequenceCount} sonuc olayi (ornegin Kernel-Power) kok neden puanlamasindan ayrildi.");
         }
 
-        if (coverageScore < 80)
+        if (limited > 0)
         {
             builder.AppendLine();
             builder.Append("Sinir: Bazi veri kaynaklari okunamadi. Bu nedenle sonuc eksik kanitla sinirli; Tarama Kapsami sekmesini kontrol edin.");
@@ -806,7 +822,7 @@ public sealed class SystemAnalysisService
                 $_.ConfigManagerErrorCode -ne 0 -and
                 $_.ConfigManagerErrorCode -notin @(22,24,45)
               } |
-              Select-Object -First 30 Name,PNPClass,ConfigManagerErrorCode |
+              Select-Object Name,PNPClass,ConfigManagerErrorCode |
               ConvertTo-Json -Depth 3 -Compress
             """;
 
@@ -984,7 +1000,7 @@ public sealed class SystemAnalysisService
         int independentSourceCount = 1,
         string crashRelation = "Dogrudan zaman eslesmesi yok",
         bool directEvidence = false,
-        string? searchKey = null)
+        string? searchKey = null, string actionId = "")
     {
         var adjustedScore = confidenceScore + GetRecencyAdjustment(latestOccurrence);
         var confidenceCap = directEvidence ? 98 : independentSourceCount >= 2 ? 92 : 85;
@@ -999,6 +1015,7 @@ public sealed class SystemAnalysisService
 
         return new Finding(severity, title, cause, evidence, recommendation)
         {
+            ActionId = actionId,
             ConfidenceScore = Math.Clamp(Math.Min(adjustedScore, confidenceCap), 5, 98),
             Correlation = correlation,
             Component = string.IsNullOrWhiteSpace(component) ? "Windows" : component,
@@ -1131,22 +1148,25 @@ public sealed class SystemAnalysisService
         if (check.Component.Contains("SMART", StringComparison.OrdinalIgnoreCase)) return "Disk firmware'i yaklasan ariza icin dogrudan tahmin sinyali bildirdi.";
         if (check.Component.Contains("Bellek Tanilama", StringComparison.OrdinalIgnoreCase)) return "Windows bellek testi fiziksel RAM veya bellek yolu sorunu algilamis olabilir.";
         if (check.Category == "Depolama") return "Disk ya da depolama havuzu Windows'a normal disi saglik/operasyon durumu bildirdi.";
-        if (check.Component.Contains("Bilesen deposu", StringComparison.OrdinalIgnoreCase)) return "Windows bilesen deposu onarilabilir bozulma bildirdi.";
+        if (check.Component.Contains("Bilesen deposu", StringComparison.OrdinalIgnoreCase)) return check.Value;
         if (check.Component.Contains("Pagefile", StringComparison.OrdinalIgnoreCase)) return "Pagefile eksikligi bellek baskisini ve dump yazimini etkileyebilir.";
         if (check.Component.Contains("dump", StringComparison.OrdinalIgnoreCase)) return "Windows cokme dokumu kapali oldugu icin sonraki mavi ekranin kok neden kaniti kaydedilmeyebilir.";
         if (check.Component.Contains("yeniden baslatma", StringComparison.OrdinalIgnoreCase)) return "Guncelleme veya kurulum islemleri tamamlanmak icin yeniden baslatma bekliyor.";
-        return "Sistem saglik denetimi normal disi bir durum bildirdi.";
+        return check.Value;
     }
 
     private static string GetHealthRecommendation(HealthCheckItem check)
     {
+        if (check.Category is "Ağ" or "Bütünlük") return check.Detail.Split('\n')[0];
+        if (check.Component == "Bilesen deposu" && check.Detail.Contains("cannot be repaired", StringComparison.OrdinalIgnoreCase))
+            return "Verileri yedekleyin ve uyumlu Windows medyasıyla yerinde onarımı değerlendirin.";
         if (check.Component.Contains("SMART", StringComparison.OrdinalIgnoreCase) || check.Category == "Depolama") return "Onemli verileri hemen yedekleyin ve ureticinin tanilama araci ile uzun test calistirin.";
         if (check.Component.Contains("Bellek Tanilama", StringComparison.OrdinalIgnoreCase)) return "XMP/EXPO'yu kapatip MemTest86 veya uretici tanilamasi ile her RAM modulunu ayri test edin.";
         if (check.Component.Contains("Bilesen deposu", StringComparison.OrdinalIgnoreCase)) return "DISM /Online /Cleanup-Image /RestoreHealth ardindan sfc /scannow calistirin.";
         if (check.Component.Contains("Pagefile", StringComparison.OrdinalIgnoreCase)) return "Sistem surucusunda Windows tarafindan yonetilen pagefile'i etkinlestirin ve yeniden baslatin.";
         if (check.Component.Contains("dump", StringComparison.OrdinalIgnoreCase)) return "Baslangic ve Kurtarma ayarlarinda Otomatik veya Kucuk bellek dokumunu etkinlestirin; sistem diskinde pagefile bulundurun.";
         if (check.Component.Contains("yeniden baslatma", StringComparison.OrdinalIgnoreCase)) return "Calismalari kaydedip Windows'u normal sekilde yeniden baslatin, sonra taramayi tekrarlayin.";
-        return "Kanit detayini teknisyenle paylasin ve ilgili bileseni uretici tanilamasi ile dogrulayin.";
+        return check.Detail;
     }
 
     private static void AddDiskSpaceFinding(List<Finding> findings)
@@ -1174,7 +1194,7 @@ public sealed class SystemAnalysisService
                 occurrenceCount: 1,
                 crashRelation: "Dump yazimini ve sistem kararliligini etkileyebilir; tek basina mavi ekran nedeni degildir",
                 directEvidence: true,
-                searchKey: drive.Name));
+                searchKey: drive.Name, actionId: "temp"));
         }
     }
 
@@ -1472,13 +1492,7 @@ public sealed class SystemAnalysisService
                record.Title.Contains("Kernel/Memory dump", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsBugCheck(EventRecordItem item)
-    {
-        return item.Id == 1001 &&
-               (item.Provider.Contains("BugCheck", StringComparison.OrdinalIgnoreCase) ||
-                item.Provider.Contains("WER-SystemErrorReporting", StringComparison.OrdinalIgnoreCase) ||
-                item.Message.Contains("bugcheck", StringComparison.OrdinalIgnoreCase));
-    }
+    private static bool IsBugCheck(EventRecordItem item) => AdvancedDumpAnalysisService.IsBugCheckEvent(item);
 
     private static bool IsKernelPower(EventRecordItem item)
     {
@@ -1525,7 +1539,7 @@ public sealed class SystemAnalysisService
 
     private static bool IsDumpWriteFailure(EventRecordItem item)
     {
-        return item.Provider.Contains("volmgr", StringComparison.OrdinalIgnoreCase) && item.Id is 45 or 46 or 49 or 161 or 162;
+        return item.Provider.Contains("volmgr", StringComparison.OrdinalIgnoreCase) && item.Id is 45 or 46 or 49 or 161;
     }
 
     private static bool IsCodeIntegrityFailure(EventRecordItem item)
@@ -1550,21 +1564,22 @@ public sealed class SystemAnalysisService
 
     private static bool IsWindowsUpdate(EventRecordItem item)
     {
-        return item.Provider.Contains("WindowsUpdate", StringComparison.OrdinalIgnoreCase) ||
+        if (item.Provider.Contains("WindowsUpdate", StringComparison.OrdinalIgnoreCase)) return item.Id is 20 or 25 or 31 or 34 or 35;
+        return
                item.Provider.Contains("Servicing", StringComparison.OrdinalIgnoreCase) ||
                item.Provider.Contains("SetupPlatform", StringComparison.OrdinalIgnoreCase) ||
-               item.LogName.Equals("Setup", StringComparison.OrdinalIgnoreCase) ||
-               item.Message.Contains("windows update", StringComparison.OrdinalIgnoreCase);
+
+               (item.LogName.Equals("Setup", StringComparison.OrdinalIgnoreCase) && item.Message.Contains("windows update", StringComparison.OrdinalIgnoreCase));
     }
 
     private static bool IsProcessorPower(EventRecordItem item)
     {
-        return item.Provider.Contains("Kernel-Processor-Power", StringComparison.OrdinalIgnoreCase);
+        return item.Provider.Contains("Kernel-Processor-Power", StringComparison.OrdinalIgnoreCase) && item.Id is 35 or 37;
     }
 
     private static bool IsDisplayDriver(EventRecordItem item)
     {
-        return item.Provider.Contains("Display", StringComparison.OrdinalIgnoreCase) ||
+        return (item.Provider.Equals("Display", StringComparison.OrdinalIgnoreCase) && item.Id == 4101) ||
                item.Message.Contains("display driver", StringComparison.OrdinalIgnoreCase) ||
                item.Message.Contains("nvlddmkm", StringComparison.OrdinalIgnoreCase) ||
                item.Message.Contains("amdkmdag", StringComparison.OrdinalIgnoreCase) ||
@@ -1573,7 +1588,7 @@ public sealed class SystemAnalysisService
 
     private static bool IsServiceControl(EventRecordItem item)
     {
-        return item.Provider.Contains("Service Control Manager", StringComparison.OrdinalIgnoreCase);
+        return item.Provider.Equals("Service Control Manager", StringComparison.OrdinalIgnoreCase) && item.Id is 7000 or 7001 or 7009 or 7011 or 7023 or 7024 or 7026 or 7031 or 7034 or 7043;
     }
 
     private static bool IsApplicationCrash(EventRecordItem item)
@@ -1583,11 +1598,11 @@ public sealed class SystemAnalysisService
             return false;
         }
 
-        return item.Provider.Contains("Application Error", StringComparison.OrdinalIgnoreCase) ||
-               item.Provider.Contains("Application Hang", StringComparison.OrdinalIgnoreCase) ||
-               item.Provider.Contains(".NET Runtime", StringComparison.OrdinalIgnoreCase) ||
-               item.Provider.Contains("Windows Error Reporting", StringComparison.OrdinalIgnoreCase) ||
-               item.Id is 1000 or 1001 or 1002;
+        return (item.Provider.Equals("Application Error", StringComparison.OrdinalIgnoreCase) && item.Id == 1000) ||
+               (item.Provider.Equals("Application Hang", StringComparison.OrdinalIgnoreCase) && item.Id == 1002) ||
+               (item.Provider.Equals(".NET Runtime", StringComparison.OrdinalIgnoreCase) && item.Id == 1026) ||
+               (item.Provider.Equals("Windows Error Reporting", StringComparison.OrdinalIgnoreCase) && item.Id == 1001 &&
+                Regex.IsMatch(item.Message, "(APPCRASH|AppHang|BEX64|CLR20r3|MoAppCrash)", RegexOptions.IgnoreCase));
     }
 
     private static bool IsReliabilityCrash(ReliabilityRecordItem item)
@@ -1601,8 +1616,7 @@ public sealed class SystemAnalysisService
                message.Contains("appcrash", StringComparison.OrdinalIgnoreCase) ||
                message.Contains("apphang", StringComparison.OrdinalIgnoreCase) ||
                source.Contains("application error", StringComparison.OrdinalIgnoreCase) ||
-               source.Contains("application hang", StringComparison.OrdinalIgnoreCase) ||
-               source.Contains("windows error", StringComparison.OrdinalIgnoreCase);
+               source.Contains("application hang", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsReliabilityUpdateProblem(ReliabilityRecordItem item)
@@ -1617,7 +1631,7 @@ public sealed class SystemAnalysisService
                       message.Contains("error", StringComparison.OrdinalIgnoreCase) ||
                       message.Contains("hata", StringComparison.OrdinalIgnoreCase) ||
                       message.Contains("basarisiz", StringComparison.OrdinalIgnoreCase) ||
-                      message.Contains("0x", StringComparison.OrdinalIgnoreCase);
+                      Regex.IsMatch(message, @"(?i)\b0x[89a-f][0-9a-f]{7}\b");
         return updateRelated && failure;
     }
 

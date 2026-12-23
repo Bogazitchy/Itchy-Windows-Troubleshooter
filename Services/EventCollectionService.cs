@@ -36,22 +36,31 @@ public sealed class EventCollectionService(ICommandRunner runner)
               @{Provider='iaStorAC'; Id=@(129,153)},
               @{Provider='volmgr'; Id=@(45,46,49,161,162)},
               @{Provider='partmgr'; Id=@(58)},
-              @{Provider='Microsoft-Windows-WHEA-Logger'; Id=@(18,19,20,47)},
+              @{Provider='Microsoft-Windows-WHEA-Logger'; Id=@(1,17,18,19,20,46,47)},
               @{Provider='Display'; Id=@(4101)},
-              @{Provider='Microsoft-Windows-Kernel-Power'; Id=@(41)},
+              @{Provider='Microsoft-Windows-Kernel-Power'; Id=@(41,86)},
+              @{Provider='Microsoft-Windows-Kernel-Boot'; Id=@(29)},
+              @{Provider='Microsoft-Windows-Resource-Exhaustion-Detector'; Id=@(2004)},
+              @{Provider='EventLog'; Id=@(6008)},
+              @{Provider='volsnap'; Id=@(25,36)},
+              @{Provider='Microsoft-Windows-DNS-Client'; Id=@(1014)},
+              @{Provider='Tcpip'; Id=@(4227,4231)},
+              @{Provider='Microsoft-Windows-NDIS'; Id=@(10400)},
+              @{Provider='Microsoft-Windows-WindowsUpdateClient'; Id=@(20,25,31)},
               @{Provider='Microsoft-Windows-WER-SystemErrorReporting'; Id=@(1001)},
               @{Provider='Microsoft-Windows-Kernel-PnP'; Id=@(219,411,442)},
               @{Provider='Microsoft-Windows-DriverFrameworks-UserMode'; Id=@(10110,10111)},
-              @{Provider='Microsoft-Windows-MemoryDiagnostics-Results'; Id=@(1101,1201)},
+              @{Provider='Microsoft-Windows-MemoryDiagnostics-Results'; Id=@(1101,1102,1201,1202)},
               @{Provider='Microsoft-Windows-Kernel-Processor-Power'; Id=@(35,37,55)},
               @{Provider='Microsoft-Windows-UserPnp'; Id=@(20001,20003)},
-              @{Provider='Service Control Manager'; Id=@(7000,7001,7009,7023,7026,7031,7034,7043)}
+              @{Provider='Service Control Manager'; Id=@(7000,7001,7009,7011,7022,7023,7024,7026,7031,7034,7043)}
             ) | ForEach-Object {
               $events += Read-Events (@{LogName='System'; StartTime=$start; ProviderName=$_.Provider; Id=$_.Id; Level=1,2,3}) 180 ([string](@{LogName='System'; StartTime=$start; ProviderName=$_.Provider; Id=$_.Id; Level=1,2,3}).LogName + '/' + [string](@{LogName='System'; StartTime=$start; ProviderName=$_.Provider; Id=$_.Id; Level=1,2,3}).ProviderName)
             }
             $events += Read-Events (@{LogName='Application'; StartTime=$start; Level=1,2}) 350 ([string](@{LogName='Application'; StartTime=$start; Level=1,2}).LogName + '/' + [string](@{LogName='Application'; StartTime=$start; Level=1,2}).ProviderName)
             $events += Read-Events (@{LogName='Setup'; StartTime=$start; Level=1,2,3}) 180 ([string](@{LogName='Setup'; StartTime=$start; Level=1,2,3}).LogName + '/' + [string](@{LogName='Setup'; StartTime=$start; Level=1,2,3}).ProviderName)
             @(
+              'Microsoft-Windows-Kernel-PnP/Configuration',
               'Microsoft-Windows-DeviceSetupManager/Admin',
               'Microsoft-Windows-DriverFrameworks-UserMode/Operational',
               'Microsoft-Windows-WindowsUpdateClient/Operational',
@@ -61,6 +70,7 @@ public sealed class EventCollectionService(ICommandRunner runner)
               $events += Read-Events (@{LogName=$_; StartTime=$start; Level=1,2,3}) 180 ([string](@{LogName=$_; StartTime=$start; Level=1,2,3}).LogName + '/' + [string](@{LogName=$_; StartTime=$start; Level=1,2,3}).ProviderName)
             }
             $events += Read-Events (@{LogName='Microsoft-Windows-Windows Defender/Operational'; StartTime=$start; Id=1116,1117,1118,1119,5001,5007}) 120 ([string](@{LogName='Microsoft-Windows-Windows Defender/Operational'; StartTime=$start; Id=1116,1117,1118,1119,5001,5007}).LogName + '/' + [string](@{LogName='Microsoft-Windows-Windows Defender/Operational'; StartTime=$start; Id=1116,1117,1118,1119,5001,5007}).ProviderName)
+            $events += Read-Events (@{LogName='Application'; StartTime=$start; ProviderName='Microsoft-Windows-User Profiles Service'; Id=1511}) 60 'Application/Microsoft-Windows-User Profiles Service'
             $selected = @($events |
               Where-Object { $_ -ne $null } |
               Group-Object {$_.LogName + '|' + $_.RecordId} |

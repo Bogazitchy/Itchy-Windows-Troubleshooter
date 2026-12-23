@@ -2,6 +2,24 @@ namespace ItchyWindowsTroubleshooter.Services;
 
 public static class RepairScripts
 {
+    // Redirected SFC output is UTF-16LE; the outer command runner reads UTF-8.
+    public const string SfcVerify = """
+        $p = [Diagnostics.Process]::new()
+        try {
+          $p.StartInfo.FileName = Join-Path ([Environment]::SystemDirectory) 'sfc.exe'
+          $p.StartInfo.Arguments = '/verifyonly'
+          $p.StartInfo.UseShellExecute = $false
+          $p.StartInfo.CreateNoWindow = $true
+          $p.StartInfo.RedirectStandardOutput = $true
+          $p.StartInfo.StandardOutputEncoding = [Text.Encoding]::Unicode
+          [void]$p.Start()
+          $text = $p.StandardOutput.ReadToEnd()
+          $p.WaitForExit()
+          Write-Output $text
+          exit $p.ExitCode
+        } finally { $p.Dispose() }
+        """;
+
     public const string ResultHelpers = """
         $steps = [System.Collections.Generic.List[object]]::new()
         function Add-Step($name, $ok, $detail) { $steps.Add([pscustomobject]@{Name=$name; Success=[bool]$ok; Detail=[string]$detail}) }
@@ -15,26 +33,33 @@ public static class RepairScripts
 
     public static string WindowsUpdateReset => ResultHelpers + "\n" + """
         $before = @{}
+        $backups = @{}
+        $touched = @()
         $failed = $false
         try {
           foreach ($name in @('wuauserv','bits','cryptsvc')) {
             $service = Get-Service $name -ErrorAction Stop
+            if ($service.Status.ToString() -notin @('Running','Stopped')) { throw "$name kararlı durumda değil." }
             $before[$name] = $service.Status.ToString()
+          }
+          foreach ($name in @('wuauserv','bits','cryptsvc')) {
+            $touched += $name
             Stop-Service $name -ErrorAction Stop
             (Get-Service $name).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
             Add-Step "Stop $name" $true 'Stopped'
           }
           $stamp = [guid]::NewGuid().ToString('N')
           foreach ($path in @("$env:SystemRoot\SoftwareDistribution", "$env:SystemRoot\System32\catroot2")) {
-            if (!(Test-Path -LiteralPath $path)) { throw "Cache directory missing: $path" }
+            if (!(Test-Path -LiteralPath $path -PathType Container)) { throw "Önbellek klasörü bulunamadı: $path" }
             $destination = "$path.itchy-$stamp"
             Rename-Item -LiteralPath $path -NewName ([IO.Path]::GetFileName($destination)) -ErrorAction Stop
-            if (!(Test-Path -LiteralPath $destination) -or (Test-Path -LiteralPath $path)) { throw "Rename verification failed: $path" }
+            if (!(Test-Path -LiteralPath $destination) -or (Test-Path -LiteralPath $path)) { throw "Ad değişikliği doğrulanamadı: $path" }
+            $backups[(Split-Path $path -Leaf)] = $destination
             Add-Step "Rename $path" $true $destination
           }
         } catch { $failed = $true; Add-Step 'Update reset' $false $_.Exception.Message }
         finally {
-          foreach ($name in $before.Keys) {
+          foreach ($name in $touched) {
             try {
               if ($before[$name] -eq 'Running') { Start-Service $name -ErrorAction Stop }
               (Get-Service $name).WaitForStatus($before[$name], [TimeSpan]::FromSeconds(30))
@@ -42,7 +67,19 @@ public static class RepairScripts
             } catch { $failed=$true; Add-Step "Restore $name" $false $_.Exception.Message }
           }
         }
-        if ($failed) { if (@($steps | Where-Object Success).Count -gt 0) { Finish-Repair 'Partial' }; Finish-Repair 'Failed' }
+        # Original cache paths can legitimately reappear after services restart.
+        foreach ($name in $before.Keys) {
+          $actual = (Get-Service $name -ErrorAction Stop).Status.ToString()
+          $ok = $actual -eq $before[$name]
+          Add-Step "Hizmet $name" $ok "Önce: $($before[$name]); sonra: $actual"
+          if (!$ok) { $failed = $true }
+        }
+        foreach ($name in $backups.Keys) {
+          $ok = Test-Path -LiteralPath $backups[$name] -PathType Container
+          Add-Step "Yedek $name" $ok $backups[$name]
+          if (!$ok) { $failed = $true }
+        }
+        if ($failed) { if ($backups.Count -gt 0) { Finish-Repair 'Partial' }; Finish-Repair 'Failed' }
         Finish-Repair 'Succeeded'
         """;
 

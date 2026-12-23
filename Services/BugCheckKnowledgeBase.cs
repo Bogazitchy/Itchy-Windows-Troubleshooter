@@ -37,7 +37,7 @@ public static class BugCheckKnowledgeBase
     {
         return NormalizeCode(bugCheckCode) switch
         {
-            "0x1E" or "0x3B" or "0x7E" => NormalizeNtStatus(Argument(arguments, 0)),
+            "0x1E" or "0x3B" or "0x7E" or "0x1000007E" => NormalizeNtStatus(Argument(arguments, 0)),
             _ => ""
         };
     }
@@ -46,8 +46,9 @@ public static class BugCheckKnowledgeBase
     {
         return NormalizeCode(bugCheckCode) switch
         {
-            "0x1E" or "0x3B" or "0x7E" => NormalizeAddress(Argument(arguments, 1)),
-            "0xA" or "0xD1" => NormalizeAddress(Argument(arguments, 3)),
+            "0x1E" or "0x3B" or "0x7E" or "0x1000007E" => NormalizeAddress(Argument(arguments, 1)),
+            "0x50" => NormalizeAddress(Argument(arguments, 2)),
+            "0xA" or "0xD1" or "0xC5" => NormalizeAddress(Argument(arguments, 3)),
             _ => ""
         };
     }
@@ -56,7 +57,8 @@ public static class BugCheckKnowledgeBase
     {
         return NormalizeCode(bugCheckCode) switch
         {
-            "0xA" or "0x50" or "0xD1" => NormalizeAddress(Argument(arguments, 0)),
+            "0x1E" when InferExceptionCode(bugCheckCode, arguments) == "0xC0000005" => NormalizeAddress(Argument(arguments, 3)),
+            "0xC5" or "0xA" or "0x50" or "0xD1" => NormalizeAddress(Argument(arguments, 0)),
             _ => ""
         };
     }
@@ -64,25 +66,29 @@ public static class BugCheckKnowledgeBase
     public static string InferAccessType(string bugCheckCode, IReadOnlyList<string> arguments)
     {
         var normalized = NormalizeCode(bugCheckCode);
-        var index = normalized is "0xA" or "0xD1" ? 2 : normalized == "0x50" ? 1 : -1;
+        if (normalized == "0x1E" && InferExceptionCode(normalized, arguments) != "0xC0000005") return "";
+        var index = normalized is "0x1E" or "0xC5" or "0xA" or "0xD1" ? 2 : normalized == "0x50" ? 1 : -1;
         if (index < 0 || !TryParseHex(Argument(arguments, index), out var value)) return "";
         return value switch
         {
             0 => "Read",
-            1 or 2 => "Write",
-            8 or 0x10 => "Execute",
+            1 => "Write",
+            2 when normalized == "0x50" => "Write",
+            2 when normalized == "0xD1" => "Execute",
+            8 when normalized != "0xC5" => "Execute",
+            0x10 when normalized == "0x50" => "Execute",
             _ => ""
         };
     }
 
     public static string TryGetContextRecord(string bugCheckCode, IReadOnlyList<string> arguments, string parsedContext)
     {
-        if (NormalizeCode(bugCheckCode) is not ("0x3B" or "0x7E")) return "";
+        if (NormalizeCode(bugCheckCode) is not ("0x3B" or "0x7E" or "0x1000007E")) return "";
         if (IsUsableAddress(parsedContext)) return NormalizeAddress(parsedContext);
         var index = NormalizeCode(bugCheckCode) switch
         {
             "0x3B" => 2,
-            "0x7E" => 3,
+            "0x7E" or "0x1000007E" => 3,
             _ => -1
         };
         var candidate = index >= 0 ? NormalizeAddress(Argument(arguments, index)) : "";
@@ -96,6 +102,18 @@ public static class BugCheckKnowledgeBase
         return string.Join(Environment.NewLine, arguments.Take(4).Select((value, index) =>
         {
             var meaning = index < info.ParameterMeanings.Count ? info.ParameterMeanings[index] : "BugCheck parametresi";
+            if (TryParseHex(Argument(arguments, 0), out var subtype))
+            {
+                meaning = (info.Code, subtype) switch
+                {
+                    ("0x9F", 3) => new[] { "Güç isteği engellendi", "Fiziksel aygıt", "Güç triyajı", "Bekleyen IRP" }[index],
+                    ("0x133", 0) => new[] { "Tek DPC/ISR", "Geçen tik", "Tik sınırı", "Triyaj bloğu" }[index],
+                    ("0x133", 1) => new[] { "Toplam yüksek IRQL süresi", "İzleme süresi", "Triyaj bloğu", "Ayrılmış" }[index],
+                    ("0x124", not 0) when index >= 2 => "Kaynağa özel",
+                    _ => meaning
+                };
+            }
+            if (value.Length == 0) return $"P{index + 1}: bilinmiyor - {meaning}";
             return $"P{index + 1}: {NormalizeAddress(value)} - {meaning}";
         }));
     }
@@ -122,8 +140,6 @@ public static class BugCheckKnowledgeBase
     public static bool TryParseHex(string value, out ulong parsed)
     {
         var token = value?.Trim().Replace("`", "") ?? "";
-        var separator = token.IndexOfAny([' ', ',', '-', ')']);
-        if (separator >= 0) token = token[..separator];
         if (token.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) token = token[2..];
         return ulong.TryParse(token, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out parsed);
     }
@@ -140,11 +156,11 @@ public static class BugCheckKnowledgeBase
             I("0x1E", "KMODE_EXCEPTION_NOT_HANDLED", "Kernel modunda yakalanmayan bir istisna olustu. Exception code ve faulting instruction asil kanittir.", "Faulting surucuyu temiz kurun; tekrarlayan erisim ihlalinde bellek kararliligini da test edin.", "Exception code", "Exception adresi", "Exception parametresi 0", "Exception parametresi 1"),
             I("0x1A", "MEMORY_MANAGEMENT", "Bellek yonetimi tutarsizlik tespit etti. RAM, paging veya bellek bozan surucu olabilir.", "XMP/EXPO'yu kapatin ve uzun MemTest86 testi uygulayin.", "Alt tur", "Alt ture ozel", "Alt ture ozel", "Alt ture ozel"),
             I("0x3B", "SYSTEM_SERVICE_EXCEPTION", "Kernel sistem servisi bir istisna uretti. Ucuncu parti surucu veya bellek bozulmasi yaygin nedendir.", "Context ve stack'teki surucuyu inceleyin; RAM kararliligini test edin.", "Exception code", "Exception adresi", "Context record", "Ayrilmis"),
-            I("0x50", "PAGE_FAULT_IN_NONPAGED_AREA", "Kernel, gecerli olmasi gereken bir bellek adresine erisemedi.", "Surucu, RAM ve paging/depolama bulgularini birlikte kontrol edin.", "Erisilen adres", "Erisim tipi", "Alt ture ozel", "Komut adresi"),
+            I("0x50", "PAGE_FAULT_IN_NONPAGED_AREA", "Kernel, gecerli olmasi gereken bir bellek adresine erisemedi.", "Surucu, RAM ve paging/depolama bulgularini birlikte kontrol edin.", "Erisilen adres", "Erisim tipi", "Komut adresi", "Sayfa hatası alt türü"),
             I("0x7B", "INACCESSIBLE_BOOT_DEVICE", "Windows acilis aygitina erisemedi.", "BIOS depolama modunu, NVMe/SATA sagligini ve chipset surucusunu kontrol edin.", "Aygit nesnesi", "Durum", "Ayrilmis", "Ayrilmis"),
             I("0x7E", "SYSTEM_THREAD_EXCEPTION_NOT_HANDLED", "Bir sistem is parcaciginda yakalanmayan istisna olustu.", "Exception context'i ve ucuncu parti stack suruculerini inceleyin.", "Exception code", "Exception adresi", "Exception record", "Context record"),
             I("0x7F", "UNEXPECTED_KERNEL_MODE_TRAP", "CPU trap hatasi; CPU, RAM, BIOS, OC veya dusuk seviyeli surucu ihtimali vardir.", "BIOS varsayilanlariyla RAM/CPU testi ve sicaklik kontrolu yapin.", "Trap numarasi", "Alt ture ozel", "Alt ture ozel", "Alt ture ozel"),
-            I("0x9F", "DRIVER_POWER_STATE_FAILURE", "Bir surucu guc durumu istegini zamaninda tamamlamadi.", "Uyku/uyanma ile ilgili aygit, BIOS ve chipset suruculerini guncelleyin.", "Guc gecisi", "Alt ture ozel", "Aygit nesnesi", "IRP"),
+            I("0x9F", "DRIVER_POWER_STATE_FAILURE", "Bir surucu guc durumu istegini zamaninda tamamlamadi.", "Uyku/uyanma ile ilgili aygit, BIOS ve chipset suruculerini guncelleyin.", "Alt tür", "Alt türe özel", "Alt türe özel", "Alt türe özel"),
             I("0xC2", "BAD_POOL_CALLER", "Bir surucu kernel bellek havuzunu hatali kullandi.", "Stack veya Verifier tarafindan isaretlenen surucuyu izole edin.", "Ihlal turu", "Alt ture ozel", "Alt ture ozel", "Alt ture ozel"),
             I("0xC4", "DRIVER_VERIFIER_DETECTED_VIOLATION", "Driver Verifier bir surucu ihlali yakaladi.", "Isaretlenen surucuyu guncelleyin veya kaldirin; test bitince Verifier'i kapatin.", "Ihlal kodu", "Alt ture ozel", "Alt ture ozel", "Alt ture ozel"),
             I("0xC5", "DRIVER_CORRUPTED_EXPOOL", "Bir surucu kernel bellek havuzunu bozdu.", "Faulting stack ve IMAGE_NAME surucusunu onceleyin; RAM'i de test edin.", "Erisilen adres", "IRQL", "Erisim tipi", "Komut adresi"),
@@ -158,7 +174,7 @@ public static class BugCheckKnowledgeBase
             I("0x119", "VIDEO_SCHEDULER_INTERNAL_ERROR", "GPU zamanlayicisi kritik bir ihlal algiladi.", "Ekran surucusunu temiz kurun ve GPU/VRAM kararliligini test edin.", "Alt tur", "Alt ture ozel", "Alt ture ozel", "Alt ture ozel"),
             I("0x124", "WHEA_UNCORRECTABLE_ERROR", "WHEA duzeltilemeyen donanim hatasi bildirdi.", "WHEA kaydini, BIOS'u, XMP/OC ayarlarini ve donanim testlerini inceleyin.", "Hata kaynagi", "WHEA error record", "MCi_STATUS yuksek", "MCi_STATUS dusuk"),
             I("0x12B", "FAULTY_HARDWARE_CORRUPTED_PAGE", "Windows donanim kaynakli bozulmus bellek sayfasi tespit etti.", "RAM modullerini tek tek, XMP kapali olarak test edin.", "Sanal adres", "Fiziksel adres", "Alt tur", "Alt ture ozel"),
-            I("0x133", "DPC_WATCHDOG_VIOLATION", "Bir DPC/ISR rutini izin verilenden uzun surdu.", "Stack'teki surucu ile NVMe/SATA ve chipset suruculerini kontrol edin.", "Ihlal turu", "Timeout", "Triyaj blogu", "Ayrilmis"),
+            I("0x133", "DPC_WATCHDOG_VIOLATION", "DPC/ISR veya yüksek IRQL süre sınırı aşıldı.", "Stack'teki surucu ile NVMe/SATA ve chipset suruculerini kontrol edin.", "Ihlal turu", "Timeout", "Triyaj blogu", "Ayrilmis"),
             I("0x139", "KERNEL_SECURITY_CHECK_FAILURE", "Kernel veri yapisi bozuldu.", "Ucuncu parti stack suruculerini ve RAM'i kontrol edin.", "Ihlal turu", "Trap frame", "Exception record", "Ayrilmis"),
             I("0x154", "UNEXPECTED_STORE_EXCEPTION", "Kernel depolama bileseni beklenmeyen istisna bildirdi.", "SMART, NTFS/disk olaylari, NVMe firmware ve RAM'i kontrol edin.", "Store context", "Exception bilgisi", "Alt ture ozel", "Alt ture ozel")
         };

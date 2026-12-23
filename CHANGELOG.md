@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.0 - 2026-12-23
+
+- Genişletilmiş Windows sağlık denetimleri ve isteğe bağlı DISM/SFC taraması.
+- BugCheck kayıtlarından durdurma kodu çıkarma, bozuk dump ve çelişen sürücü kanıtlarını ayırma.
+- Ana panelde bulgu arama, ilgili araca geçiş ve onarım sonuçlarını raporlama.
+- SFC ve DISM sonrası doğrulama, Windows Update adımlarının ayrı kontrolü.
+
 ## 1.4.1 - 2026-09-23
 
 - Resmî ITCHY logosu uygulamanın marka alanına ve Ayarlar bölümüne eklendi.

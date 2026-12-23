@@ -488,6 +488,9 @@
                             <TextBlock Text="{Binding AdminStatus}" Foreground="{StaticResource MutedBrush}" Margin="0,8,0,0" TextWrapping="Wrap"/>
                         </StackPanel>
                     </Border>
+                    <CheckBox x:Name="VerifyFiles" Foreground="{StaticResource TextBrush}" Margin="0,0,0,10" IsEnabled="{Binding IsIdle}" ToolTip="Kapsamlı taramada DISM /ScanHealth ve SFC /verifyonly çalıştırır. Yönetici izni gerekir ve uzun sürebilir.">
+                        <TextBlock Text="DISM ve SFC ile derin kontrol" TextWrapping="Wrap"/>
+                    </CheckBox>
                     <Button Click="StartScan_Click" Style="{StaticResource PrimaryButton}" IsEnabled="{Binding IsIdle}">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock FontFamily="Segoe Fluent Icons" Text="&#xE768;" FontSize="15" Margin="0,0,8,0"/>
@@ -529,8 +532,8 @@
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
                 <StackPanel>
-                    <TextBlock Text="Teknik servis arıza teşhis asistanı" FontSize="21" FontWeight="Bold" Foreground="{StaticResource TextBrush}"/>
-                    <TextBlock Text="{Binding HeaderSummary}" Foreground="{StaticResource MutedBrush}" Margin="0,5,0,0"/>
+                    <TextBlock Text="Windows teşhisi" TextWrapping="Wrap" FontSize="21" FontWeight="Bold" Foreground="{StaticResource TextBrush}"/>
+                    <TextBlock Text="{Binding HeaderSummary}" TextWrapping="Wrap" Foreground="{StaticResource MutedBrush}" Margin="0,5,0,0"/>
                 </StackPanel>
                 <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="20,0,0,0">
                     <TextBlock Text="WINDOWS 10 / 11" Foreground="{StaticResource MutedBrush}" FontSize="10" FontWeight="Bold" HorizontalAlignment="Right" Margin="0,0,0,6"/>
@@ -570,35 +573,27 @@
                 </Border>
             </UniformGrid>
 
-            <TabControl Grid.Row="2" Style="{StaticResource MainTabControl}" ItemContainerStyle="{StaticResource MainTabItem}">
+            <TabControl x:Name="Pages" Grid.Row="2" Style="{StaticResource MainTabControl}" ItemContainerStyle="{StaticResource MainTabItem}">
                 <TabControl.ItemsPanel>
                     <ItemsPanelTemplate>
                         <WrapPanel IsItemsHost="True"/>
                     </ItemsPanelTemplate>
                 </TabControl.ItemsPanel>
                 <TabItem Header="Ana Panel">
-                    <Grid Margin="0,14,0,0">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="2*"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <Border Grid.Column="0" Style="{StaticResource Card}">
-                            <Grid>
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto"/>
-                                    <RowDefinition Height="Auto"/>
-                                    <RowDefinition Height="*"/>
-                                </Grid.RowDefinitions>
-                                <StackPanel Grid.Row="0">
-                                    <TextBlock Text="Analiz Sonucu" Style="{StaticResource SectionTitle}"/>
-                                    <Border Background="{StaticResource InsetBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="6" Padding="14" Margin="0,0,0,14">
-                                        <TextBlock Text="{Binding AnalysisSummary}" Style="{StaticResource CopyableText}" TextWrapping="Wrap" Foreground="{StaticResource TextBrush}" FontSize="14" LineHeight="20"/>
-                                    </Border>
-                                </StackPanel>
-                                <TextBlock Grid.Row="1" Text="Oncelikli Bulgular" Style="{StaticResource SectionTitle}"/>
-                                <ListBox Grid.Row="2" ItemsSource="{Binding Findings}" Background="Transparent" BorderThickness="0" Foreground="{StaticResource TextBrush}"
-                                         HorizontalContentAlignment="Stretch" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-                                    <ListBox.ItemTemplate>
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="0,12,0,0">
+                        <StackPanel>
+                            <TextBlock Text="Analiz sonucu" Style="{StaticResource SectionTitle}"/>
+                            <TextBlock Text="{Binding AnalysisSummary}" Style="{StaticResource CopyableText}" TextWrapping="Wrap" FontSize="14" LineHeight="20" Margin="0,0,10,14"/>
+                            <TextBlock Text="{Binding RepairStatus}" Foreground="{StaticResource CyanBrush}" TextWrapping="Wrap" Margin="0,0,10,10"/>
+                            <Expander Visibility="{Binding IsLocalCase, Converter={StaticResource BoolToVisibility}}" Header="Sistem özeti" Margin="0,0,0,12">
+                                <TextBlock Text="{Binding SystemInfoText}" Style="{StaticResource CopyableText}" TextWrapping="Wrap"/>
+                            </Expander>
+                            <TextBlock Text="Bulgular ve çözüm adımları" Style="{StaticResource SectionTitle}"/>
+                            <TextBlock Text="Bileşen, hata kodu veya bulgu ara" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,4"/>
+                            <TextBox Text="{Binding FindingQuery, UpdateSourceTrigger=PropertyChanged}" ToolTip="Bileşen, hata kodu veya bulgu ara" AutomationProperties.Name="Bulgu ara" Padding="8" Margin="0,0,10,8"/>
+                            <TextBlock Text="{Binding FindingCountText}" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,8"/>
+                            <ItemsControl ItemsSource="{Binding FilteredFindings}" Margin="0,0,10,0">
+                                    <ItemsControl.ItemTemplate>
                                         <DataTemplate>
                                             <Border Background="{StaticResource ElevatedBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,10">
                                                 <StackPanel>
@@ -624,24 +619,18 @@
                                                         <Run Text="Mavi ekran iliskisi: "/><Run Text="{Binding CrashRelation, Mode=OneWay}"/>
                                                     </TextBlock>
                                                     <TextBlock Text="{Binding Cause}" Style="{StaticResource CopyableText}" Foreground="#C9D1D9" TextWrapping="Wrap" Margin="0,7,0,0"/>
-                                                    <TextBlock Text="{Binding Evidence}" Style="{StaticResource CopyableText}" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,7,0,0"/>
+                                                    <Expander Header="Kanıtı göster" Margin="0,6,0,0"><TextBlock Text="{Binding Evidence}" Style="{StaticResource CopyableText}" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,7,0,0"/>
+                                                    </Expander>
                                                     <TextBlock Text="{Binding Recommendation}" Style="{StaticResource CopyableText}" Foreground="#C9D1D9" TextWrapping="Wrap" Margin="0,7,0,0"/>
+                                                    <Button HorizontalAlignment="Left" Margin="0,10,0,0" Content="{Binding ActionLabel}" Tag="{Binding ActionId}" Click="FindingAction_Click"
+                                                            IsEnabled="{Binding DataContext.CanUseLocalActions, RelativeSource={RelativeSource AncestorType=Window}}" Visibility="{Binding HasAction, Converter={StaticResource BoolToVisibility}}"/>
                                                 </StackPanel>
                                             </Border>
                                         </DataTemplate>
-                                    </ListBox.ItemTemplate>
-                                </ListBox>
-                            </Grid>
-                        </Border>
-                        <Border Grid.Column="1" Style="{StaticResource Card}">
-                            <ScrollViewer VerticalScrollBarVisibility="Auto">
-                                <StackPanel>
-                                    <TextBlock Text="Sistem Ozeti" Style="{StaticResource SectionTitle}"/>
-                                    <TextBlock Text="{Binding SystemInfoText}" Style="{StaticResource CopyableText}" TextWrapping="Wrap" Foreground="#C9D1D9"/>
-                                </StackPanel>
-                            </ScrollViewer>
-                        </Border>
-                    </Grid>
+                                    </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </ScrollViewer>
                 </TabItem>
 
                 <TabItem Header="Sistem Bilgileri">
@@ -696,7 +685,7 @@
                     </Grid>
                 </TabItem>
 
-                <TabItem Header="Mavi Ekran">
+                <TabItem x:Name="CrashPage" Header="Mavi Ekran">
                     <Grid Margin="0,14,0,0">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
@@ -1006,7 +995,7 @@
                     </Grid>
                 </TabItem>
 
-                <TabItem Header="Sistem Koruma">
+                <TabItem Header="Sistem Koruma" IsEnabled="{Binding IsLocalCase}">
                     <Border Style="{StaticResource Card}" Margin="0,14,0,0">
                         <StackPanel>
                             <TextBlock Text="Sistem Koruma ve Geri Yukleme" Style="{StaticResource SectionTitle}"/>
@@ -1028,9 +1017,19 @@
                     </Border>
                 </TabItem>
 
-                <TabItem Header="Onarım Araçları">
+                <TabItem x:Name="RepairPage" Header="Onarım Araçları">
                     <ScrollViewer Margin="0,14,0,0" VerticalScrollBarVisibility="Auto">
                         <StackPanel>
+                            <TextBlock Text="{Binding RepairStatus}" TextWrapping="Wrap" Margin="0,0,0,10" Foreground="{StaticResource CyanBrush}"/>
+                            <ItemsControl ItemsSource="{Binding RepairHistory}" Visibility="{Binding IsLocalCase, Converter={StaticResource BoolToVisibility}}">
+                                <ItemsControl.ItemTemplate><DataTemplate>
+                                    <Expander Margin="0,0,0,8">
+                                        <Expander.Header><TextBlock TextWrapping="Wrap"><Run Text="{Binding Title, Mode=OneWay}"/> • <Run Text="{Binding OutcomeText, Mode=OneWay}"/></TextBlock></Expander.Header>
+                                        <TextBox Text="{Binding Output, Mode=OneWay}" IsReadOnly="True" MaxHeight="200" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/>
+                                    </Expander>
+                                </DataTemplate></ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                            <StackPanel IsEnabled="{Binding CanUseLocalActions}" Visibility="{Binding IsLocalCase, Converter={StaticResource BoolToVisibility}}">
                             <TextBlock Text="Sistem koruma" Style="{StaticResource SectionTitle}"/>
                             <TextBlock Text="{Binding ProtectionStatus}" TextWrapping="Wrap" Margin="0,0,0,12"/>
                             <WrapPanel>
@@ -1040,21 +1039,22 @@
                             <TextBlock Text="CHKDSK hedef birimi" Margin="0,8,0,4"/>
                             <ComboBox ItemsSource="{Binding DiskDrives}" SelectedItem="{Binding SelectedDrive}" Width="140" HorizontalAlignment="Left" Margin="0,0,0,12"/>
                             <WrapPanel>
-                            <Button Content="SFC Taramasi" Tag="sfc" Click="Repair_Click"/>
+                            <Button Content="SFC onarımı" Tag="sfc" Click="Repair_Click"/>
                             <Button Content="DISM CheckHealth" Tag="dism-check" Click="Repair_Click"/>
                             <Button Content="DISM ScanHealth" Tag="dism-scan" Click="Repair_Click"/>
                             <Button Content="DISM RestoreHealth" Tag="dism-restore" Click="Repair_Click"/>
-                            <Button Content="CHKDSK Kontrolu" Tag="chkdsk-scan" Click="Repair_Click"/>
+                            <Button Content="CHKDSK kontrolü" Tag="chkdsk-scan" Click="Repair_Click"/>
                             <Button Content="CHKDSK /f onarım" Tag="chkdsk-repair" Click="Repair_Click"/>
                             <Button Content="CHKDSK /r yüzey taraması" Tag="chkdsk-surface" Click="Repair_Click"/>
                             <Button Content="Windows Update Reset" Tag="wu-reset" Click="Repair_Click"/>
-                            <Button Content="Ag Onarimi" Tag="network-reset" Click="Repair_Click"/>
+                            <Button Content="Ağ onarımı" Tag="network-reset" Click="Repair_Click"/>
                             <Button Content="DNS Temizle" Tag="dns" Click="Repair_Click"/>
                             <Button Content="Windows Store Cache Reset" Tag="store" Click="Repair_Click"/>
                             <Button Content="Defender Hizli Tarama" Tag="defender" Click="Repair_Click"/>
-                            <Button Content="Gecici Dosya Temizleme" Tag="temp" Click="Repair_Click"/>
-                            <Button Content="Yazici Spooler Onarimi" Tag="spooler" Click="Repair_Click"/>
+                            <Button Content="Geçici dosya temizleme" Tag="temp" Click="Repair_Click"/>
+                            <Button Content="Yazdırma hizmetini onar" Tag="spooler" Click="Repair_Click"/>
                         </WrapPanel>
+                        </StackPanel>
                     </StackPanel>
                     </ScrollViewer>
                 </TabItem>

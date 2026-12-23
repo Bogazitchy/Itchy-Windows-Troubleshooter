@@ -20,6 +20,9 @@ public sealed class WindowLayoutTests
             {
                 var window = new MainWindow(initializeBackgroundServices: false);
                 Assert.NotNull(window.Icon);
+                window.Findings.Add(new(Models.Severity.Warning, "SFC • Bütünlük ihlali", "Windows sistem dosyalarında değişiklik bulundu.", "SFC /verifyonly", "Önce bileşen deposunu kontrol edin.") { ActionId = "sfc" });
+                window.FindingQuery = "SFC";
+                window.AnalysisSummary = "Bir bulgu incelenmeli.";
                 var root = (Grid)window.Content;
                 root.Background = window.Background;
                 foreach (var (width, height) in new[] { (1320, 820), (1093, 560), (910, 470) })

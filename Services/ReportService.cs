@@ -20,7 +20,7 @@ public sealed class ReportService
         return new ReportResult(htmlPath, textPath);
     }
 
-    private static string BuildHtml(ReportSnapshot s)
+    internal static string BuildHtml(ReportSnapshot s)
     {
         var html = new StringBuilder();
         html.AppendLine("""
@@ -140,6 +140,10 @@ public sealed class ReportService
         html.AppendLine($"<article class='card' data-searchable><h3>Sistem Koruma</h3><p>{E(s.ProtectionStatus)}</p></article>");
         AppendTable(html, "Geri Yukleme Noktalari", ["Zaman", "Aciklama", "Tip"], s.RestorePoints.Select(x => new[] { x.CreatedAt?.ToString("dd.MM.yyyy HH:mm") ?? "", x.Description, x.Type }));
         AppendTable(html, "Calistirilan Onarimlar", ["Baslik", "Basladi", "Bitti", "Sonuc"], s.RepairHistory.Select(x => new[] { x.Title, x.StartedAt.ToString("dd.MM.yyyy HH:mm"), x.FinishedAt.ToString("dd.MM.yyyy HH:mm"), x.OutcomeText }));
+        if (s.RepairHistory.Count > 0)
+            html.AppendLine("<p>Tarama bulguları işlem sonrasında otomatik yenilenmez. Güncel durum için yeniden tarayın.</p>");
+        foreach (var repair in s.RepairHistory)
+            html.AppendLine($"<details class='raw-block' data-searchable><summary>{E(repair.Title)} • {E(repair.OutcomeText)}</summary><pre>{E(repair.Output)}</pre></details>");
         EndSection(html);
 
         BeginSection(html, "logs", "Ham Uygulama Logu", "Tarama ve komut calistirma gecmisi");
@@ -158,7 +162,7 @@ public sealed class ReportService
         return html.ToString();
     }
 
-    private static string BuildText(ReportSnapshot s)
+    internal static string BuildText(ReportSnapshot s)
     {
         var text = new StringBuilder();
         text.AppendLine("ITCHY Windows Troubleshooter Raporu");
@@ -209,6 +213,7 @@ public sealed class ReportService
             text.AppendLine($"Muhtemel Sebep: {finding.Cause}");
             text.AppendLine($"Kanit: {finding.Evidence}");
             text.AppendLine($"Onerilen Islem: {finding.Recommendation}");
+            if (finding.HasAction) text.AppendLine($"Uygulamadaki işlem: {finding.ActionLabel}");
             text.AppendLine();
         }
 
@@ -335,6 +340,7 @@ public sealed class ReportService
         html.AppendLine($"<div class='finding-head'><b class='{finding.Severity.ToString().ToLowerInvariant()}'>{E(finding.SeverityText)}</b><span class='pill'>Kanıt puanı {finding.ConfidenceScore}/100 - {E(finding.Confidence)}</span><h3>{E(finding.Title)}</h3></div>");
         html.AppendLine($"<p class='finding-meta'><b>Bilesen:</b> {E(finding.Component)} | <b>Rol:</b> {E(finding.Role)} | <b>Guncellik:</b> {E(finding.RecencyText)} | <b>Tekrar:</b> {finding.OccurrenceCount} | <b>Bagimsiz kaynak:</b> {finding.IndependentSourceCount}</p>");
         html.AppendLine($"<p><b>Mavi ekran iliskisi:</b> {E(finding.CrashRelation)}</p><p><b>Kanit korelasyonu:</b> {E(finding.Correlation)}</p><p><b>Muhtemel Sebep:</b> {E(finding.Cause)}</p><p><b>Kanit:</b> {E(finding.Evidence)}</p><p><b>Onerilen Islem:</b> {E(finding.Recommendation)}</p>");
+        if (finding.HasAction) html.AppendLine($"<p><b>Uygulamadaki işlem:</b> {E(finding.ActionLabel)}</p>");
         if (!string.IsNullOrWhiteSpace(finding.SearchKey))
         {
             html.AppendLine($"<div class='finding-actions'><button type='button' class='evidence-link' data-evidence-query='{E(finding.SearchKey)}'>Ilgili kayitlari ac</button></div>");
